@@ -1,5 +1,10 @@
 import type { AskAiIndexStatus } from '../shared/ask-ai-index-status'
-import type { ChatCountSummary, RecordingChunkResult } from '../shared/types'
+import type {
+  AiEngine,
+  ChatCountSummary,
+  CodexCliStatus,
+  RecordingChunkResult
+} from '../shared/types'
 import type { SpeechLicenseNotice } from '../shared/speech-licenses'
 import type { MemoryFailure } from '../shared/memory-failure'
 import type {
@@ -315,6 +320,11 @@ export interface IpcInvokeEvents {
   'prefs:get-notes-engine-upgrade-eligible': []
   'prefs:get-notes-engine-ready-dismissed': []
   'prefs:set-notes-engine-ready-dismissed': [dismissed: boolean]
+  'prefs:get-ai-engine': []
+  'prefs:set-ai-engine': [engine: AiEngine]
+  'prefs:get-codex-model': []
+  'prefs:set-codex-model': [model: string]
+  'codex:check-status': []
   'ollama:get-setup-status': []
   'ollama:retry-setup': []
   'whisper:get-setup-status': []
@@ -504,6 +514,11 @@ export interface IpcInvokeReturns {
   'prefs:get-notes-engine-upgrade-eligible': boolean
   'prefs:get-notes-engine-ready-dismissed': boolean
   'prefs:set-notes-engine-ready-dismissed': void
+  'prefs:get-ai-engine': AiEngine
+  'prefs:set-ai-engine': void
+  'prefs:get-codex-model': string
+  'prefs:set-codex-model': void
+  'codex:check-status': CodexCliStatus
   'ollama:get-setup-status': OllamaSetupStatus
   'ollama:retry-setup': void
   'whisper:get-setup-status': WhisperSetupStatus
@@ -571,6 +586,7 @@ export interface IpcOnEvents {
   'prefs:appearance-changed': [appearance: AppearanceMode]
   'prefs:ui-language-changed': [language: UiLanguageCode]
   'prefs:experimental-speaker-diarization-changed': [enabled: boolean]
+  'prefs:ai-engine-changed': [engine: AiEngine]
   'feedback:contact-initiated': [surface: SupportEmailSurface]
   'feedback:critical-ui-changed': [suppressed: boolean]
   'e2e:track-analytics-event': [payload: { event: string; properties?: Record<string, unknown> }]

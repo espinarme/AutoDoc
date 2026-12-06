@@ -23,7 +23,11 @@ import {
   extractQuantityMentions,
   quantityMentionsEquivalent
 } from './notes-quantity-canonicalizer'
-import { sanitizeWriterRecords, classifyLiteralWriterEvidence, type WriterGroundingCategory } from './notes-writer-grounding'
+import {
+  sanitizeWriterRecords,
+  classifyLiteralWriterEvidence,
+  type WriterGroundingCategory
+} from './notes-writer-grounding'
 import {
   isWindowsTopicWriterEnabled,
   isWindowsTopicLineWriterEnabled,
@@ -40,9 +44,18 @@ import {
   WINDOWS_TOPIC_LINE_WRITER_PROMPT
 } from './windows-notes-experiment'
 import { OllamaEmbeddingProvider } from './ollama-embedding'
-import { WINDOWS_OUTLINE_PROMPT, countCompleteOutlineBullets, outlineToWriterJson } from './windows-notes-outline'
+import {
+  WINDOWS_OUTLINE_PROMPT,
+  countCompleteOutlineBullets,
+  outlineToWriterJson
+} from './windows-notes-outline'
 import { windowsNotesModelExperiment } from './windows-notes-model-experiment'
-import { isWindowsEvidenceWriterEnabled, WINDOWS_EVIDENCE_WRITER_PROMPT, WINDOWS_EVIDENCE_WRITER_FORMAT, evidenceToWriterJson } from './windows-notes-evidence'
+import {
+  isWindowsEvidenceWriterEnabled,
+  WINDOWS_EVIDENCE_WRITER_PROMPT,
+  WINDOWS_EVIDENCE_WRITER_FORMAT,
+  evidenceToWriterJson
+} from './windows-notes-evidence'
 import { isDenseScriptMeetingLanguage } from '../../shared/meeting-language'
 import {
   activeMeetingLanguage,
@@ -141,7 +154,6 @@ function usesSimulatedWindowsNotesSuccess(): boolean {
     process.env.AUTODOC_TEST_OLLAMA_SUMMARY_MODE === 'fixed-success'
   )
 }
-
 
 function parseDevPositiveInt(raw: string | undefined): number | undefined {
   if (raw == null || raw === '') return undefined
@@ -682,7 +694,8 @@ function coerceWriterTimestampValue(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value)) return value
   if (typeof value === 'string') {
     const trimmed = value.trim()
-    if (isWindowsTopicLineWriterEnabled() && /^L\d+$/u.test(trimmed)) return Number(trimmed.slice(1))
+    if (isWindowsTopicLineWriterEnabled() && /^L\d+$/u.test(trimmed))
+      return Number(trimmed.slice(1))
     if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
       const parsed = Number(trimmed)
       if (Number.isFinite(parsed)) return parsed
@@ -838,8 +851,14 @@ export function countCompleteTightWriterItems(raw: string): number {
       if (end >= 0) {
         try {
           const row = JSON.parse(raw.slice(i, end + 1))
-          if (typeof row.c === 'string' && typeof row.s === 'number' && typeof row.e === 'number') { count++; i = end; continue }
-        } catch { /* Continue scanning incomplete catalog output. */ }
+          if (typeof row.c === 'string' && typeof row.s === 'number' && typeof row.e === 'number') {
+            count++
+            i = end
+            continue
+          }
+        } catch {
+          /* Continue scanning incomplete catalog output. */
+        }
       }
     }
     if (raw[i] !== '[') continue
@@ -852,8 +871,10 @@ export function countCompleteTightWriterItems(raw: string): number {
         parsed.length >= 2 &&
         typeof parsed[0] === 'string' &&
         (typeof parsed[1] === 'string' ||
-          (isWindowsCatalogWriterEnabled() && parsed.length >= 3 &&
-            typeof parsed[1] === 'number' && typeof parsed[2] === 'number'))
+          (isWindowsCatalogWriterEnabled() &&
+            parsed.length >= 3 &&
+            typeof parsed[1] === 'number' &&
+            typeof parsed[2] === 'number'))
       ) {
         count += 1
         i = end
@@ -1038,15 +1059,16 @@ export function shouldStopWindowsTightWriterStream(
   platform: NodeJS.Platform = process.platform,
   itemCap = WINDOWS_TIGHT_STREAM_ITEM_CAP
 ): boolean {
-  if (platform === 'win32' && isWindowsOutlineWriterEnabled()) return countCompleteOutlineBullets(raw) >= itemCap
-  return (
-    isTightWriterEnabled(platform) &&
-    countCompleteTightWriterItems(raw) >= itemCap
-  )
+  if (platform === 'win32' && isWindowsOutlineWriterEnabled())
+    return countCompleteOutlineBullets(raw) >= itemCap
+  return isTightWriterEnabled(platform) && countCompleteTightWriterItems(raw) >= itemCap
 }
 
 /** Normalize complete illegal integer tokens without changing strings or valid JSON. */
-export function repairJsonLeadingZeroIntegers(raw: string): { json: string; replacedCount: number } {
+export function repairJsonLeadingZeroIntegers(raw: string): {
+  json: string
+  replacedCount: number
+} {
   let inString = false
   let escape = false
   let copiedThrough = 0
@@ -1216,9 +1238,15 @@ export function inspectCompactWriterPayload(
       const next = queue.shift()
       if (typeof next === 'number') continue
       let item: unknown = flattenWriterItem(next)
-      if (topicTuples && isWindowsCatalogWriterEnabled() && Array.isArray(item) &&
-          item.length >= 3 && typeof item[0] === 'string' &&
-          typeof item[1] === 'number' && typeof item[2] === 'number') {
+      if (
+        topicTuples &&
+        isWindowsCatalogWriterEnabled() &&
+        Array.isArray(item) &&
+        item.length >= 3 &&
+        typeof item[0] === 'string' &&
+        typeof item[1] === 'number' &&
+        typeof item[2] === 'number'
+      ) {
         item = ['', item[0], item[1], item[2], ...item.slice(3)]
       }
       if (
@@ -1234,7 +1262,14 @@ export function inspectCompactWriterPayload(
         drops.push({ reason: 'unexpandable_item', category: dest })
         continue
       }
-      if (topicTuples && isWindowsCatalogWriterEnabled() && !Array.isArray(item) && expandedItem.content && !expandedItem.title) expandedItem.title = expandedItem.content
+      if (
+        topicTuples &&
+        isWindowsCatalogWriterEnabled() &&
+        !Array.isArray(item) &&
+        expandedItem.content &&
+        !expandedItem.title
+      )
+        expandedItem.title = expandedItem.content
       // Preserve the experimental tuple meaning through the same 2/3-field
       // recovery accepted by the tight writer. Never reinterpret the topic as
       // a record title merely because the model omitted its citation slots.
@@ -1443,7 +1478,9 @@ export const SMALL_MODEL_WRITER_EXAMPLE_VALUE_REPLACEMENTS: ReadonlyArray<
 function withoutEnglishWriterExampleValues(prompt: string, smallModel: boolean): string {
   return [
     ...TIGHT_WRITER_KEYED_RECORD_REPLACEMENTS,
-    ...(smallModel ? SMALL_MODEL_WRITER_EXAMPLE_VALUE_REPLACEMENTS : WRITER_EXAMPLE_VALUE_REPLACEMENTS)
+    ...(smallModel
+      ? SMALL_MODEL_WRITER_EXAMPLE_VALUE_REPLACEMENTS
+      : WRITER_EXAMPLE_VALUE_REPLACEMENTS)
   ].reduce((current, [english, replacement]) => current.replace(english, replacement), prompt)
 }
 
@@ -1722,9 +1759,10 @@ export class OllamaProvider implements LLMProvider {
   }
 
   async embedNotes(texts: string[]): Promise<number[][]> {
-    if (!isWindowsSemanticWriterEnabled()) throw new Error('Windows semantic experiment is disabled')
+    if (!isWindowsSemanticWriterEnabled())
+      throw new Error('Windows semantic experiment is disabled')
     const provider = new OllamaEmbeddingProvider(this.baseUrl, undefined, { num_gpu: 0 }, 0)
-    if (!await provider.isAvailable()) throw new Error('Local embedding model is unavailable')
+    if (!(await provider.isAvailable())) throw new Error('Local embedding model is unavailable')
     return provider.embed(texts)
   }
 
@@ -1794,9 +1832,11 @@ export class OllamaProvider implements LLMProvider {
       // hosts when callers pass false (e.g. Windows notes path in segmentation).
       const memory = this.getHostMemorySnapshot()
       const shouldUseLowMemory =
-        (memory.freeGiB != null && memory.freeGiB < (
-          this.contextProfile === 'low-memory' ? LOW_MEMORY_CONTEXT_EXIT_FREE_GIB : LOW_MEMORY_CONTEXT_ENTER_FREE_GIB
-        )) ||
+        (memory.freeGiB != null &&
+          memory.freeGiB <
+            (this.contextProfile === 'low-memory'
+              ? LOW_MEMORY_CONTEXT_EXIT_FREE_GIB
+              : LOW_MEMORY_CONTEXT_ENTER_FREE_GIB)) ||
         (memory.totalGiB != null && memory.totalGiB < LOW_MEMORY_TOTAL_GIB_THRESHOLD)
 
       if (shouldUseLowMemory) {
@@ -1971,7 +2011,8 @@ export class OllamaProvider implements LLMProvider {
         reportActivity
       )
     } finally {
-      if (this.windowsWholeMeeting || this.windowsWideChunks) this.contextTokens = priorContextTokens
+      if (this.windowsWholeMeeting || this.windowsWideChunks)
+        this.contextTokens = priorContextTokens
       this.windowsWholeMeeting = false
       this.windowsWideChunks = false
       reportActivity?.(null)
@@ -1987,16 +2028,33 @@ export class OllamaProvider implements LLMProvider {
   ): Promise<MeetingSegments> {
     // Opt-in CPU experiment: bound both input size and available host memory.
     // Longer meetings and constrained hosts keep the existing chunked path.
-    const memory = isWindowsWholeWriterEnabled() || isWindowsWideWriterEnabled() ? this.getHostMemorySnapshot() : null
-    this.windowsWholeMeeting = isWindowsWholeWriterEnabled() && this.contextProfile === 'windows-cpu' &&
-      transcript.length > 4000 && transcript.length <= 60000 &&
-      (memory?.totalGiB ?? 0) >= 16 && (memory?.freeGiB ?? 0) >= 8
+    const memory =
+      isWindowsWholeWriterEnabled() || isWindowsWideWriterEnabled()
+        ? this.getHostMemorySnapshot()
+        : null
+    this.windowsWholeMeeting =
+      isWindowsWholeWriterEnabled() &&
+      this.contextProfile === 'windows-cpu' &&
+      transcript.length > 4000 &&
+      transcript.length <= 60000 &&
+      (memory?.totalGiB ?? 0) >= 16 &&
+      (memory?.freeGiB ?? 0) >= 8
     if (this.windowsWholeMeeting) this.contextTokens = 32768
-    this.windowsWideChunks = isWindowsWideWriterEnabled() && this.contextProfile === 'windows-cpu' &&
-      transcript.length > 4000 && (memory?.totalGiB ?? 0) >= 16 && (memory?.freeGiB ?? 0) >= 5
+    this.windowsWideChunks =
+      isWindowsWideWriterEnabled() &&
+      this.contextProfile === 'windows-cpu' &&
+      transcript.length > 4000 &&
+      (memory?.totalGiB ?? 0) >= 16 &&
+      (memory?.freeGiB ?? 0) >= 5
     if (this.windowsWideChunks) this.contextTokens = 8192
     const chunks = this.chunkTranscript(transcript)
-    this.windowsCatalogTuples = isWindowsCatalogWriterEnabled() && !isWindowsWholeWriterEnabled() && !isWindowsWideWriterEnabled() && !isWindowsSemanticWriterEnabled() && !isWindowsOutlineWriterEnabled() && chunks.length > 1
+    this.windowsCatalogTuples =
+      isWindowsCatalogWriterEnabled() &&
+      !isWindowsWholeWriterEnabled() &&
+      !isWindowsWideWriterEnabled() &&
+      !isWindowsSemanticWriterEnabled() &&
+      !isWindowsOutlineWriterEnabled() &&
+      chunks.length > 1
     const estMinutes = durationMinutes ?? Math.max(5, Math.round(transcript.length / 750))
     const durationMs = estMinutes * 60 * 1000
     const transcriptTimestamps = this.extractTimestampsMs(transcript)
@@ -2199,10 +2257,15 @@ export class OllamaProvider implements LLMProvider {
             isWindowsTopicWriterEnabled() &&
             process.env.AUTODOC_TEST_NOTES_FAIL_FAST === '1'
           ) {
-            console.error(`Windows notes experiment stopped early: writer parse failure in chunk ${i + 1}/${chunks.length}`)
+            console.error(
+              `Windows notes experiment stopped early: writer parse failure in chunk ${i + 1}/${chunks.length}`
+            )
             logAutodocEvent({
-              area: 'segmentation', message: 'notes experiment stopped early', meetingId,
-              level: 'warn', context: { reason: 'writer_parse', chunkIndex: i + 1, chunkCount: chunks.length }
+              area: 'segmentation',
+              message: 'notes experiment stopped early',
+              meetingId,
+              level: 'warn',
+              context: { reason: 'writer_parse', chunkIndex: i + 1, chunkCount: chunks.length }
             })
             throw lastError
           }
@@ -2338,10 +2401,118 @@ export class OllamaProvider implements LLMProvider {
     return merged
   }
 
+  /**
+   * Shared chunk-and-parse pipeline reused by external LLM backends (e.g. Codex CLI)
+   * without duplicating grounding, line-citation resolution, or deduplication logic.
+   */
+  async summarizeWithCustomCaller(params: {
+    meetingId: string
+    transcript: string
+    chunkChars: number
+    durationMinutes?: number
+    onProgress?: (percent: number) => void
+    buildChunkPrompt: (ctx: {
+      chunkIndex: number
+      chunkCount: number
+      writerTranscript: string
+      knownTopics: string[]
+      durationMinutes: number
+    }) => string
+    invokeChunk: (prompt: string, attempt: number) => Promise<string>
+  }): Promise<MeetingSegments> {
+    const {
+      meetingId,
+      transcript,
+      chunkChars,
+      durationMinutes,
+      onProgress,
+      buildChunkPrompt,
+      invokeChunk
+    } = params
+    const effectiveChunkChars = isDenseScriptMeetingLanguage(activeMeetingLanguage())
+      ? Math.round(chunkChars / DENSE_SCRIPT_CHUNK_CHARS_DIVISOR)
+      : chunkChars
+    const chunks = packTranscriptChunks(transcript, effectiveChunkChars, true, true)
+    const estMinutes = durationMinutes ?? Math.max(5, Math.round(transcript.length / 750))
+    const durationMs = estMinutes * 60 * 1000
+    const transcriptTimestamps = this.extractTimestampsMs(transcript)
+
+    const merged: MeetingSegmentsWithCandidates = {
+      decisions: [],
+      actionItems: [],
+      information: [],
+      discussion: [],
+      statusUpdates: []
+    }
+    this.lastWriterSkips = []
+    this.writerEvalSamples = []
+    this.lastWriterParseDrops = []
+
+    for (let i = 0; i < chunks.length; i++) {
+      const chunkTranscriptLines = this.parseTranscriptLines(chunks[i])
+      const macLineReferences = encodeMacNotesLineReferences(chunks[i])
+      const writerTranscript = macLineReferences.promptTranscript
+      const knownTopics = this.extractKnownTopics(merged)
+      const prompt = buildChunkPrompt({
+        chunkIndex: i,
+        chunkCount: chunks.length,
+        writerTranscript,
+        knownTopics,
+        durationMinutes: estMinutes
+      })
+
+      let lastError: Error | null = null
+      let chunkResult: MeetingSegmentsWithCandidates | null = null
+      for (let attempt = 0; attempt <= 1; attempt++) {
+        try {
+          onProgress?.(writerProgressPercent(i, 0.15, chunks.length))
+          const raw = await invokeChunk(prompt, attempt)
+          const parsedChunk = this.parseResponseWithStats(
+            meetingId,
+            raw,
+            merged,
+            durationMs,
+            transcriptTimestamps,
+            chunkTranscriptLines,
+            macLineReferences.startMsByLineId,
+            macLineReferences.promptTranscript
+          )
+          chunkResult = parsedChunk.segments
+          this.lastWriterParseDrops.push(...parsedChunk.drops)
+          break
+        } catch (err) {
+          lastError = err instanceof Error ? err : new Error(String(err))
+          if (lastError.message === 'SEGMENTATION_PREEMPTED') throw lastError
+        }
+      }
+
+      if (!chunkResult) {
+        throw lastError ?? new Error(`LLM summarization failed on chunk ${i + 1}/${chunks.length}`)
+      }
+
+      merged.decisions.push(...chunkResult.decisions)
+      merged.actionItems.push(...chunkResult.actionItems)
+      merged.information.push(...chunkResult.information)
+      merged.discussion.push(...chunkResult.discussion)
+      merged.statusUpdates.push(...chunkResult.statusUpdates)
+      if (chunkResult.nextStepCandidates?.length) {
+        merged.nextStepCandidates ??= []
+        merged.nextStepCandidates.push(...chunkResult.nextStepCandidates)
+      }
+      onProgress?.(writerProgressPercent(i, 1, chunks.length))
+    }
+
+    this.normalizeMergedTopics(merged)
+    this.dedupeNearDuplicateItems(merged)
+    return merged
+  }
+
   private extractKnownTopics(segments: MeetingSegments): string[] {
     if (isWindowsOutlineWriterEnabled()) {
       const recent = new Map<string, string>()
-      for (const item of this.flattenSegments(segments).sort((a, b) => a.sourceStartMs - b.sourceStartMs)) {
+      for (const item of this.flattenSegments(segments).sort(
+        (a, b) => a.sourceStartMs - b.sourceStartMs
+      )) {
         const label = item.topic?.trim()
         if (!label) continue
         const key = label.normalize('NFKC').toLocaleLowerCase().replace(/\s+/gu, ' ')
@@ -2407,9 +2578,11 @@ export class OllamaProvider implements LLMProvider {
   private getEnglishSystemPrompt(): string {
     if (isWindowsEvidenceWriterEnabled()) return WINDOWS_EVIDENCE_WRITER_PROMPT
     if (isWindowsOutlineWriterEnabled() && isTightWriterEnabled()) return WINDOWS_OUTLINE_PROMPT
-    if (this.windowsWholeMeeting && isWindowsWholeWriterEnabled()) return WINDOWS_WHOLE_WRITER_PROMPT
+    if (this.windowsWholeMeeting && isWindowsWholeWriterEnabled())
+      return WINDOWS_WHOLE_WRITER_PROMPT
     if (this.windowsWideChunks && isWindowsWideWriterEnabled()) return WINDOWS_WIDE_WRITER_PROMPT
-    if (this.windowsCatalogTuples && isWindowsCatalogWriterEnabled()) return WINDOWS_CATALOG_WRITER_PROMPT
+    if (this.windowsCatalogTuples && isWindowsCatalogWriterEnabled())
+      return WINDOWS_CATALOG_WRITER_PROMPT
     if (isWindowsTopicLineWriterEnabled() && isTightWriterEnabled())
       return WINDOWS_TOPIC_LINE_WRITER_PROMPT
     if (isWindowsTopicWriterEnabled() && isTightWriterEnabled()) return WINDOWS_TOPIC_WRITER_PROMPT
@@ -2449,8 +2622,10 @@ export class OllamaProvider implements LLMProvider {
       const previous = knownTopics.slice(-12)
       return `\n\nExcerpt ${chunkIndex + 1}/${chunkCount}. At most 6 new bullets. Do not summarize subjects absent from this excerpt.${previous.length ? ` Earlier subject headings (context only): ${JSON.stringify(previous)}. Reuse an exact heading when this excerpt continues that subject; otherwise name the new subject.` : ''}`
     }
-    if (this.windowsWholeMeeting) return '\n\nThis is the complete meeting. Summarize its important outcomes and follow-ups, at most 32 records.'
-    if (this.windowsWideChunks) return `\n\nPart ${chunkIndex + 1}/${chunkCount}. Strongest NEW notes only, at most 12 records. Use broad subject headings that cover related details.`
+    if (this.windowsWholeMeeting)
+      return '\n\nThis is the complete meeting. Summarize its important outcomes and follow-ups, at most 32 records.'
+    if (this.windowsWideChunks)
+      return `\n\nPart ${chunkIndex + 1}/${chunkCount}. Strongest NEW notes only, at most 12 records. Use broad subject headings that cover related details.`
     const knownTopicGuidance =
       !isTightWriterEnabled() && knownTopics.length > 0
         ? ` Reuse these exact topic strings whenever they fit instead of inventing a new one: ${knownTopics.join('; ')}.`
@@ -2469,7 +2644,8 @@ export class OllamaProvider implements LLMProvider {
 
     if (isTightWriterEnabled()) {
       if (isWindowsTopicWriterEnabled()) {
-        if (this.windowsCatalogTuples) return `\n\nPart ${chunkIndex + 1}/${chunkCount}. Strongest NEW records only; at most 6 items. No headings.`
+        if (this.windowsCatalogTuples)
+          return `\n\nPart ${chunkIndex + 1}/${chunkCount}. Strongest NEW records only; at most 6 items. No headings.`
         return `\n\nPart ${chunkIndex + 1}/${chunkCount}. Strongest NEW notes only; at most 6 items. Label each subject from this excerpt.`
       }
       return `\n\nThis is part ${chunkIndex + 1} of ${chunkCount} of the meeting. Strongest NEW notes only, at most 6 items. One fact in one category. Omit empty categories.`
@@ -2673,11 +2849,12 @@ export class OllamaProvider implements LLMProvider {
           promptHash,
           systemChars: systemPrompt.length,
           userChars: userContent.length,
-          format: isWindowsOutlineWriterEnabled() || shouldOmitWindowsTightResponseFormat()
-            ? 'none'
-            : this.getNotesResponseFormat() === 'json'
-              ? 'json'
-              : 'schema',
+          format:
+            isWindowsOutlineWriterEnabled() || shouldOmitWindowsTightResponseFormat()
+              ? 'none'
+              : this.getNotesResponseFormat() === 'json'
+                ? 'json'
+                : 'schema',
           options: requestOptions,
           runners: this.safeSnapshotRunners()
         }
@@ -2692,7 +2869,10 @@ export class OllamaProvider implements LLMProvider {
       const modelExperiment = windowsNotesModelExperiment(this.model)
       if (modelExperiment && this.windowsWholeMeeting) {
         const { Agent } = await import('undici')
-        wholeMeetingDispatcher = new Agent({ headersTimeout: REQUEST_TIMEOUT_MS, bodyTimeout: STREAM_TIMEOUT_MS })
+        wholeMeetingDispatcher = new Agent({
+          headersTimeout: REQUEST_TIMEOUT_MS,
+          bodyTimeout: STREAM_TIMEOUT_MS
+        })
       }
       res = await fetch(`${this.baseUrl}/api/${modelExperiment ? 'generate' : 'chat'}`, {
         ...(wholeMeetingDispatcher ? { dispatcher: wholeMeetingDispatcher } : {}),
@@ -2702,10 +2882,12 @@ export class OllamaProvider implements LLMProvider {
           model: this.model,
           ...(modelExperiment
             ? { system: systemPrompt, prompt: userContent }
-            : { messages: [
-                { role: 'system', content: systemPrompt },
-                { role: 'user', content: userContent }
-              ] }),
+            : {
+                messages: [
+                  { role: 'system', content: systemPrompt },
+                  { role: 'user', content: userContent }
+                ]
+              }),
           stream: true,
           ...(windowsNotesModelExperiment(this.model) ? { think: false } : {}),
           ...(isWindowsOutlineWriterEnabled() || shouldOmitWindowsTightResponseFormat()
@@ -2810,7 +2992,15 @@ export class OllamaProvider implements LLMProvider {
               content += responseText
               streamedTokenCount += 1
               onToken?.()
-              const windowsStreamCapped = shouldStopWindowsTightWriterStream(content, process.platform, this.windowsWholeMeeting ? 32 : this.windowsWideChunks ? 12 : WINDOWS_TIGHT_STREAM_ITEM_CAP)
+              const windowsStreamCapped = shouldStopWindowsTightWriterStream(
+                content,
+                process.platform,
+                this.windowsWholeMeeting
+                  ? 32
+                  : this.windowsWideChunks
+                    ? 12
+                    : WINDOWS_TIGHT_STREAM_ITEM_CAP
+              )
               const macStreamCapped = shouldStopMacWriterStream(content)
               if (windowsStreamCapped || macStreamCapped) {
                 const macElapsedMs = macStreamCapped
@@ -2926,9 +3116,13 @@ export class OllamaProvider implements LLMProvider {
     return process.platform === 'darwin' || process.platform === 'win32'
   }
 
-  private getNotesResponseFormat(): 'json' | typeof WINDOWS_CATALOG_WRITER_FORMAT | typeof WINDOWS_EVIDENCE_WRITER_FORMAT {
+  private getNotesResponseFormat():
+    | 'json'
+    | typeof WINDOWS_CATALOG_WRITER_FORMAT
+    | typeof WINDOWS_EVIDENCE_WRITER_FORMAT {
     if (isWindowsEvidenceWriterEnabled()) return WINDOWS_EVIDENCE_WRITER_FORMAT
-    if (this.windowsCatalogTuples && isWindowsCatalogWriterEnabled()) return WINDOWS_CATALOG_WRITER_FORMAT
+    if (this.windowsCatalogTuples && isWindowsCatalogWriterEnabled())
+      return WINDOWS_CATALOG_WRITER_FORMAT
     return 'json'
   }
 
@@ -3073,9 +3267,8 @@ export class OllamaProvider implements LLMProvider {
     const strategies = [
       // An intentional Windows catalog stream stop ends at a complete object.
       // Close only its containers instead of trimming off the last valid note.
-      (text: string) => isWindowsCatalogWriterEnabled() && /\}\s*$/u.test(text)
-        ? this.closeJSON(text)
-        : null,
+      (text: string) =>
+        isWindowsCatalogWriterEnabled() && /\}\s*$/u.test(text) ? this.closeJSON(text) : null,
       // Strategy 1: cut at last complete array item "},"
       (text: string) => {
         const idx = text.lastIndexOf('},')
@@ -3215,7 +3408,9 @@ export class OllamaProvider implements LLMProvider {
       try {
         if (!promptTranscript || !macLineStartMsById) throw new Error('Missing literal source map')
         raw = evidenceToWriterJson(raw, promptTranscript)
-      } catch (error) { throw new WriterParseError(raw, error instanceof Error ? error.message : String(error)) }
+      } catch (error) {
+        throw new WriterParseError(raw, error instanceof Error ? error.message : String(error))
+      }
     }
     if (isWindowsOutlineWriterEnabled()) raw = outlineToWriterJson(raw)
     const topicTuples = isWindowsTopicWriterEnabled() && isTightWriterEnabled()
@@ -3335,7 +3530,8 @@ export class OllamaProvider implements LLMProvider {
             process.platform === 'darwin' &&
             rawKey === 'action_items' &&
             !sanitizedRecords.some(
-              (record) => record.category === 'action_items' && record.content === groundedItem.content
+              (record) =>
+                record.category === 'action_items' && record.content === groundedItem.content
             )
           ) {
             const title = capitalize(String(groundedItem.title))
@@ -3343,7 +3539,12 @@ export class OllamaProvider implements LLMProvider {
             result.nextStepCandidates ??= []
             result.nextStepCandidates.push({
               id: writerSegmentId(
-                meetingId, 'action_item', title, content, citedRange.startMs, citedRange.endMs
+                meetingId,
+                'action_item',
+                title,
+                content,
+                citedRange.startMs,
+                citedRange.endMs
               ),
               meetingId,
               category: 'action_item',
@@ -3389,10 +3590,23 @@ export class OllamaProvider implements LLMProvider {
                 transcriptLines
               )
           if (sourceRange && isWindowsEvidenceWriterEnabled()) {
-            const exactLines = transcriptLines.filter(line => line.startMs >= sourceRange.startMs && line.startMs <= sourceRange.endMs)
-            const evidenceCategory = classifyLiteralWriterEvidence(rawKey as WriterGroundingCategory, String(groundedItem.content), exactLines)
+            const exactLines = transcriptLines.filter(
+              (line) => line.startMs >= sourceRange.startMs && line.startMs <= sourceRange.endMs
+            )
+            const evidenceCategory = classifyLiteralWriterEvidence(
+              rawKey as WriterGroundingCategory,
+              String(groundedItem.content),
+              exactLines
+            )
             groundingAccepted += 1
-            acceptedCandidates = [{ destinationKey: fieldMap[evidenceCategory], destinationCategory: CATEGORY_MAP[evidenceCategory], item: groundedItem, sourceRange }]
+            acceptedCandidates = [
+              {
+                destinationKey: fieldMap[evidenceCategory],
+                destinationCategory: CATEGORY_MAP[evidenceCategory],
+                item: groundedItem,
+                sourceRange
+              }
+            ]
           } else if (sourceRange && sanitizeWindowsRecords) {
             // The tight writer synthesizes paraphrased claims, so grounding
             // verifies checkable atoms rather than verbatim anchoring.

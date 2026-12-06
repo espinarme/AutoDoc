@@ -53,6 +53,7 @@ import {
   OllamaProvider,
   shouldSanitizeWindowsWriterRecords
 } from './services/llm'
+import { CodexCliProvider, RoutedLlmProvider } from './services/codex-cli'
 import { isOllamaStartCancelledError, OllamaManager } from './services/ollama-manager'
 import { useAskAiGenerationPriority } from './services/ask-ai-policy'
 import { OllamaSetupCoordinator } from './services/ollama-setup-coordinator'
@@ -975,12 +976,12 @@ app.whenReady().then(async () => {
     const hasLegacyAudio = await stat(legacyAudioPath)
       .then(() => true)
       .catch(() => false)
-    const audioFile = hasSystemAudio
-      ? 'system.webm'
-      : hasMicAudio
-        ? 'mic.webm'
-        : hasLegacyAudio
-          ? 'audio.webm'
+    const audioFile = hasLegacyAudio
+      ? 'audio.webm'
+      : hasSystemAudio
+        ? 'system.webm'
+        : hasMicAudio
+          ? 'mic.webm'
           : undefined
     return {
       hasVideo,
@@ -1284,6 +1285,12 @@ app.whenReady().then(async () => {
   // Windows jobs bind their model through scan, retries and unload. Keep the
   // existing shared-provider behavior on macOS and Linux.
   const notesOllamaProvider = process.platform === 'win32' ? createOllamaProvider() : ollamaProvider
+  const codexProvider = new CodexCliProvider(prefsStore.getCodexModel(), notesOllamaProvider)
+  const routedNotesProvider = new RoutedLlmProvider(
+    () => prefsStore.getAiEngine(),
+    codexProvider,
+    notesOllamaProvider
+  )
   managedOllamaManager.on('notes-model-plan', (plan: { usingLegacyFallback: boolean }) => {
     if (plan.usingLegacyFallback && prefsStore.isOnboardingComplete()) {
       prefsStore.setNotesEngineUpgradeEligible(true)
@@ -1450,14 +1457,15 @@ app.whenReady().then(async () => {
     on: (event, listener) => managedOllamaManager.on(event, listener)
   }
   const segmentationService = new SegmentationService(
-    notesOllamaProvider,
+    routedNotesProvider,
     segmentationOllamaReadiness,
     recordingService.getRecordingsBaseDir(),
     localProcessingCoordinator,
     () => whisperManager.getMacProcessingProfile(),
     () => whisperManager.getEffectiveMacProcessingProfile(),
     () => whisperManager.getWindowsProcessingProfile(),
-    () => whisperManager.getEffectiveWindowsProcessingProfile()
+    () => whisperManager.getEffectiveWindowsProcessingProfile(),
+    () => prefsStore.getAiEngine()
   )
   ipcMain.handle(
     'app:get-runtime-info',
@@ -1478,6 +1486,8 @@ app.whenReady().then(async () => {
       whisperModel: whisperManager.getModelName(),
       transcriptionBackend: whisperManager.getTranscriptionBackend(),
       ollamaModel: managedOllamaManager.getModel(),
+      aiEngine: prefsStore.getAiEngine(),
+      codexModel: prefsStore.getCodexModel() || null,
       ...getRuntimeAnalyticsHardware(whisperManager)
     })
   )
@@ -2398,7 +2408,9 @@ app.whenReady().then(async () => {
     () => prefsStore.getMeetingLanguage(),
     {
       meetingIndex,
-      getWriterContextTokens: () => notesOllamaProvider.getGenerationContextTokens(),
+      getAiEngine: () => prefsStore.getAiEngine(),
+      codexProvider,
+      getWriterContextTokens: () => routedNotesProvider.getGenerationContextTokens(),
       getPendingNotesIds: () => segmentationService.getPendingMeetingIds(),
       isProcessing: () =>
         transcriptionService.hasActiveOrQueuedWork() ||
@@ -2523,6 +2535,26 @@ app.whenReady().then(async () => {
         })
         console.error('Failed to set up speaker diarization after enabling experimental mode:', err)
       })
+    },
+    undefined,
+    (engine) => {
+      if (engine === 'ollama') {
+        ensureOllamaRunning()
+      }
+      void (
+        engine === 'codex'
+          ? codexProvider.checkConnection()
+          : ollamaRuntime.resolveAskAiAvailability()
+      )
+        .then((available) => {
+          for (const win of BrowserWindow.getAllWindows()) {
+            win.webContents.send('chat:availability-changed', available)
+          }
+        })
+        .catch(() => {})
+    },
+    (model) => {
+      codexProvider.setModel(model)
     }
   )
 
@@ -2561,7 +2593,9 @@ app.whenReady().then(async () => {
 
     recoverPendingWork()
     if (process.platform === 'win32' && !isRealSetupTest) {
-      ensureOllamaRunning()
+      if (prefsStore.getAiEngine() === 'ollama') {
+        ensureOllamaRunning()
+      }
       void whisperManager.resolveWindowsTranscriptionBackend()
     }
     maybeStartDevTranscriptionRetry()
@@ -2577,8 +2611,10 @@ app.whenReady().then(async () => {
 
       powerMonitor.on('resume', () => {
         recordMainDiagnosticAction({ category: 'system', action: 'resume' })
-        markOllamaResumed()
-        scheduleOllamaCheckAfterWake()
+        if (prefsStore.getAiEngine() === 'ollama') {
+          markOllamaResumed()
+          scheduleOllamaCheckAfterWake()
+        }
         recoverPendingWork()
       })
 

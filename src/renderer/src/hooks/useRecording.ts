@@ -5,8 +5,7 @@ import {
   startCapture,
   stopCapture,
   setUnrecoverableCaptureHandler,
-  takeChunkSaveFailure,
-  setVideoDisabledHandler
+  takeChunkSaveFailure
 } from '../services/recording-capture'
 import { detectMeetingWindow } from '../services/window-detection'
 import {
@@ -79,7 +78,6 @@ export function useRecording() {
     sources,
     isLoadingSources,
     setRecordingState,
-    setVideoDisabled,
     tick,
     reset,
     setSources,
@@ -255,19 +253,6 @@ export function useRecording() {
       }),
     [handleStop]
   )
-
-  useEffect(() => {
-    setVideoDisabledHandler(async (disabledMeetingId) => {
-      const currentState = useRecordingStore.getState()
-      if (!currentState.isRecording || currentState.meetingId !== disabledMeetingId) {
-        return
-      }
-
-      setVideoDisabled(true)
-      await window.electronAPI.invoke('recording:video-capture-ended-early', disabledMeetingId)
-    })
-    return () => setVideoDisabledHandler(null)
-  }, [setVideoDisabled])
 
   return {
     isRecording,

@@ -1386,6 +1386,54 @@ export function registerRecordingIpc(
     return !videoProcessingFailed
   }
 
+  /** Merge dual-source mic + system audio into a seekable, encrypted audio.webm for playback. */
+  async function buildPlaybackAudioMix(
+    meetingDir: string,
+    ffmpegPath: string | null,
+    meetingId: string
+  ): Promise<void> {
+    if (!ffmpegPath) return
+    const screenPath = join(meetingDir, 'screen.webm')
+    const audioPath = join(meetingDir, 'audio.webm')
+    const micPath = join(meetingDir, 'mic.webm')
+    const systemPath = join(meetingDir, 'system.webm')
+
+    const [screenStat, audioStat, micStat, systemStat] = await Promise.all([
+      stat(screenPath).catch(() => null),
+      stat(audioPath).catch(() => null),
+      stat(micPath).catch(() => null),
+      stat(systemPath).catch(() => null)
+    ])
+    if (screenStat || audioStat || !micStat || !systemStat) return
+
+    const tempFiles: string[] = []
+    const mergedTmp = join(meetingDir, 'audio-merged-tmp.webm')
+    const seekableTmp = join(meetingDir, 'audio-seekable-tmp.webm')
+    try {
+      const micInput = await decryptAudioForMux(micPath, tempFiles)
+      const systemInput = await decryptAudioForMux(systemPath, tempFiles)
+      await mergeAudioFiles(ffmpegPath, micInput, systemInput, mergedTmp)
+      await remuxForSeeking(ffmpegPath, mergedTmp, seekableTmp, meetingId)
+      await replaceFileWithRetry(seekableTmp, audioPath)
+      if (!(await isEncrypted(audioPath))) {
+        await encryptFileInPlace(audioPath)
+      }
+    } catch (err) {
+      noteDiskFullFailure(meetingId, err)
+      logAutodocFailure({
+        area: 'recording',
+        message: 'Failed to build playback audio mix',
+        error: err,
+        meetingId
+      })
+      console.warn('Failed to build playback audio mix (falling back to single track):', err)
+    } finally {
+      await Promise.all(
+        [...tempFiles, mergedTmp, seekableTmp].map((tempPath) => unlink(tempPath).catch(() => {}))
+      )
+    }
+  }
+
   async function runWindowsVideoPostProcessingJob(meetingId: string): Promise<void> {
     const jobStartedAt = Date.now()
     const baseDir = recordingService.getRecordingsBaseDir()
@@ -1596,6 +1644,7 @@ export function registerRecordingIpc(
           broadcastEntryUpdated(meetingId)
           enqueueWindowsVideoJob(meetingId)
         } else {
+          await buildPlaybackAudioMix(meetingDir, ffmpegPath, meetingId)
           workingMetadata = await clearWindowsFinalizingState(
             meetingId,
             workingMetadata,
@@ -2017,6 +2066,7 @@ export function registerRecordingIpc(
       await encryptScreenWebmIfNeeded(meetingDir, meetingId, (err) =>
         noteDiskFullFailure(meetingId, err)
       )
+      await buildPlaybackAudioMix(meetingDir, ffmpegPath, meetingId)
 
       {
         try {

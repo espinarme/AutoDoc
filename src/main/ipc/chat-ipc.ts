@@ -27,7 +27,8 @@ import { join } from 'path'
 import { stat } from 'fs/promises'
 import { readMetadata } from '../services/calendar-matcher'
 import type { OllamaProvider } from '../services/llm'
-import type { CalendarEvent, ChatCountSummary } from '../../shared/types'
+import type { CodexCliProvider } from '../services/codex-cli'
+import type { AiEngine, CalendarEvent, ChatCountSummary } from '../../shared/types'
 import type { CalendarManager } from '../services/calendar-manager'
 import { logAutodocEvent, logAutodocFailure } from '../services/autodoc-log'
 import {
@@ -247,11 +248,15 @@ export function registerChatIpc(
     acquireGenerationPriority?: (signal?: AbortSignal) => Promise<(() => void) | undefined>
     getPendingNotesIds?: () => string[]
     getWriterContextTokens?: () => number
+    getAiEngine?: () => AiEngine
+    codexProvider?: CodexCliProvider
   } = {}
 ): (() => void) & {
   indexChanged: (trigger?: 'launch' | 'notes' | 'model', model?: string) => void
   getIndexStatus: () => AskAiIndexStatus
 } {
+  const useCodex = (): boolean =>
+    options.getAiEngine?.() === 'codex' && Boolean(options.codexProvider)
   // Resolve at request time: hardware selection and legacy fallback can change
   // after registration. The shared notes provider may have a test-only override.
   const writerModel = (): string =>
@@ -276,7 +281,11 @@ export function registerChatIpc(
   // Machines that cannot run Ask AI well hide it, so nothing below may use them in the
   // background until the launch-time decision allows it. A runtime without the decision allows it.
   const askAiAvailability = (): boolean | null =>
-    ollamaManager.getAskAiAvailability ? ollamaManager.getAskAiAvailability() : true
+    useCodex()
+      ? true
+      : ollamaManager.getAskAiAvailability
+        ? ollamaManager.getAskAiAvailability()
+        : true
   const availabilitySenders = new Set<WebContents>()
   const deferredIndexChanges: Array<Parameters<typeof indexChanged>> = []
   const openSenders = new Map<number, WebContents>()
@@ -297,7 +306,9 @@ export function registerChatIpc(
             return passageIndex.inspect(await meetingIndex.listMeetings())
           },
           prepare: async (signal, onProgress) => {
-            await waitForOllama(ollamaManager, signal)
+            if (!useCodex()) {
+              await waitForOllama(ollamaManager, signal)
+            }
             return passageIndex.prepare(await meetingIndex.listMeetings(), canIndex, {
               signal,
               batchSize: 16,
@@ -790,6 +801,56 @@ export function registerChatIpc(
     }
     if (!shouldRewriteAskAiAnswer(result) || (!result.conversation && !result.excerpts?.length)) {
       return localizeDirectAnswer(result.content, language, signal)
+    }
+    if (useCodex()) {
+      const codexProvider = options.codexProvider!
+      try {
+        const evidenceBlocks = (result.excerpts ?? []).slice(0, 24).map((excerpt, index) => {
+          const recorded = new Date(excerpt.date)
+          const stamp = Number.isFinite(recorded.getTime()) ? recorded.toISOString() : 'unknown'
+          return `[${index + 1}] ${excerpt.title} · ${excerpt.kind} · recorded ${stamp}\n${excerpt.text.trim()}`
+        })
+        const conversationLines = (result.conversation?.history ?? [])
+          .slice(-6)
+          .map((turn) => `${turn.role === 'user' ? 'User' : 'Assistant'}: ${turn.content}`)
+          .join('\n')
+        const inventoryContext = result.conversation?.recordings
+          ? `RECORDINGS:\n${result.conversation.recordings}`
+          : ''
+        const calendarContext = result.conversation?.calendar
+          ? `CALENDAR:\n${result.conversation.calendar}`
+          : ''
+        const effectiveQuestion = result.conversation
+          ? (result.conversation.question ?? question)
+          : result.recheck
+            ? `Recheck the prior answer against the evidence; correct it if wrong. Prior question: ${result.recheck.question}\nPrior answer: ${result.recheck.priorAnswer}\nUser: ${chatReplyRequest(question).question}`
+            : chatReplyRequest(question).question
+        const systemPrompt = `${CHAT_SYSTEM_PROMPT}\n\n${chatLanguageInstruction(language)}\nCite supporting sources inline with [1], [2], etc. matching the evidence numbers when applicable. If the evidence does not answer the question, reply with "${ASK_AI_NO_EVIDENCE_FALLBACK} [0]".`
+        const userPrompt = [
+          inventoryContext,
+          calendarContext,
+          evidenceBlocks.length > 0
+            ? `EVIDENCE:\n${evidenceBlocks.join('\n\n')}`
+            : `PRIOR CONTEXT:\n${result.content}`,
+          conversationLines ? `RECENT CONVERSATION:\n${conversationLines}` : '',
+          `QUESTION:\n${effectiveQuestion}`
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+        const rewritten = await codexProvider.streamChat({
+          system: systemPrompt,
+          messages: [{ role: 'user', content: userPrompt }],
+          onChunk,
+          signal
+        })
+        if (useAskAiAd202Rules() && answerIsOnlyNoEvidenceMarker(rewritten)) {
+          return `${await localizeDirectAnswer(ASK_AI_NO_EVIDENCE_FALLBACK, language, signal)} [0]`
+        }
+        return rewritten.trim() || result.content
+      } catch (error) {
+        if (isAbortError(error) || signal?.aborted || result.conversation) throw error
+        return result.content
+      }
     }
     // Extractive answers never wait: with no server running they return as-is.
     if (!result.conversation && !(await ollamaManager.isServerRunning())) return result.content
@@ -1373,6 +1434,14 @@ export function registerChatIpc(
     if (language === 'en') return answer
     const countAnswer = localizeRecordingCount(answer, language)
     if (countAnswer) return countAnswer
+    const system = `${chatLanguageInstruction(language)} Translate only the user's text from a meeting app; recordings are audio recordings of meetings. Preserve every fact, number, date, meeting title, and list order. Return only the translated answer; do not add information.`
+    if (useCodex()) {
+      return options.codexProvider!.completeChat({
+        system,
+        messages: [{ role: 'user', content: answer }],
+        signal
+      })
+    }
     await waitForOllama(ollamaManager, signal)
     return completeOllamaChat({
       baseUrl: ollamaManager.getBaseUrl(),
@@ -1380,7 +1449,7 @@ export function registerChatIpc(
       messages: [
         {
           role: 'system',
-          content: `${chatLanguageInstruction(language)} Translate only the user's text from a meeting app; recordings are audio recordings of meetings. Preserve every fact, number, date, meeting title, and list order. Return only the translated answer; do not add information.`
+          content: system
         },
         { role: 'user', content: answer }
       ],
@@ -1480,6 +1549,9 @@ export function registerChatIpc(
   })
 
   async function warmupAttempt(): Promise<{ warmed: boolean; reason?: string }> {
+    if (useCodex()) {
+      return { warmed: true }
+    }
     if (process.env.AUTODOC_ASK_AI_WARMUP === '0' || askAiAvailability() !== true)
       return { warmed: false, reason: 'disabled' }
     if (options.canWarmup && !(await options.canWarmup())) {
@@ -1534,6 +1606,9 @@ export function registerChatIpc(
     if (sender && !availabilitySenders.has(sender)) {
       availabilitySenders.add(sender)
       sender.once?.('destroyed', () => availabilitySenders.delete(sender))
+    }
+    if (useCodex()) {
+      return await options.codexProvider!.checkConnection()
     }
     return (await ollamaManager.resolveAskAiAvailability?.()) ?? true
   })
@@ -1665,6 +1740,22 @@ export function registerChatIpc(
             return
           }
 
+          if (useCodex()) {
+            const messages = buildChatMessages(context, question, normalizedHistory, language)
+            const systemMessage = messages.find((m) => m.role === 'system')?.content
+            const chatMessages = messages.filter((m) => m.role !== 'system')
+            const content = await options.codexProvider!.streamChat({
+              system: systemMessage,
+              messages: chatMessages,
+              signal: controller.signal,
+              onChunk: (chunk) => {
+                sender.send('chat:chunk', { requestId, content: chunk } satisfies ChatStreamPayload)
+              }
+            })
+            sender.send('chat:done', { requestId, content } satisfies ChatDonePayload)
+            return
+          }
+
           await waitForOllama(ollamaManager, controller.signal)
           let content = ''
           await streamOllamaChat({
@@ -1683,11 +1774,11 @@ export function registerChatIpc(
           sender.send('chat:done', { requestId, content } satisfies ChatDonePayload)
         }
 
-        if (ASK_AI_MODE === 'agent' && !scopedIds?.length) {
+        if (!useCodex() && ASK_AI_MODE === 'agent' && !scopedIds?.length) {
           await runAgentTurn()
           return
         }
-        if (ASK_AI_MODE === 'v1' && !scopedIds?.length) {
+        if (!useCodex() && ASK_AI_MODE === 'v1' && !scopedIds?.length) {
           await runV1Turn()
           return
         }

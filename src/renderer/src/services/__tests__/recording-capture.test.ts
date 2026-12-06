@@ -113,7 +113,7 @@ class MockAudioContext {
 }
 
 function segmentTimingCalls(): Array<{
-  type: 'video' | 'mic' | 'system'
+  type: 'mic' | 'system'
   segmentIndex: number
   offsetMs: number
 }> {
@@ -121,24 +121,9 @@ function segmentTimingCalls(): Array<{
     .mocked(window.electronAPI.invoke)
     .mock.calls.filter(([channel]) => channel === 'recording:save-segment-timing')
     .map(([, , type, segmentIndex, offsetMs]) => ({
-      type: type as 'video' | 'mic' | 'system',
+      type: type as 'mic' | 'system',
       segmentIndex: segmentIndex as number,
       offsetMs: offsetMs as number
-    }))
-}
-
-function segmentEndCalls(): Array<{
-  type: 'video' | 'mic' | 'system'
-  segmentIndex: number
-  endOffsetMs: number
-}> {
-  return vi
-    .mocked(window.electronAPI.invoke)
-    .mock.calls.filter(([channel]) => channel === 'recording:save-segment-end')
-    .map(([, , type, segmentIndex, endOffsetMs]) => ({
-      type: type as 'video' | 'mic' | 'system',
-      segmentIndex: segmentIndex as number,
-      endOffsetMs: endOffsetMs as number
     }))
 }
 
@@ -215,20 +200,45 @@ describe('recording-capture', () => {
     vi.clearAllMocks()
   })
 
-  it('keeps a translation key on a screen-access failure toast', async () => {
+  it('fails to start when neither system audio nor microphone has a live audio track', async () => {
     const { startCapture } = await import('../recording-capture')
     const { useToastStore } = await import('../../stores/toast')
     useToastStore.setState({ activeToast: null })
-    getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
-      const stream = createMockStreamForConstraints(constraints)
-      if (constraints.audio === false) stream.getVideoTracks().forEach((track) => track.stop())
-      return Promise.resolve(stream)
-    })
-    await expect(startCapture('window:1', 'meeting-1')).rejects.toThrow()
+    getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) =>
+      constraints.audio && constraints.video
+        ? Promise.resolve(new MockMediaStream([new MockTrack('video')]))
+        : Promise.reject(new DOMException('Denied', 'NotAllowedError'))
+    )
+    await expect(startCapture('window:1', 'meeting-1')).rejects.toThrow(
+      'No audio capture streams are live.'
+    )
     expect(useToastStore.getState().activeToast).toMatchObject({
-      messageKey: 'recording.screenPermission',
+      messageKey: 'recording.microphoneRevoked',
       action: { labelKey: 'upcoming.openSettings' }
     })
+  })
+
+  it('does not start a video recorder or record video chunks/timings', async () => {
+    const recorderMimeTypes: string[] = []
+    class TrackingMediaRecorder extends MockMediaRecorder {
+      constructor(stream: MockMediaStream, options?: MediaRecorderOptions) {
+        super(stream, options)
+        recorderMimeTypes.push(options?.mimeType ?? '')
+      }
+    }
+    vi.stubGlobal('MediaRecorder', TrackingMediaRecorder)
+
+    const { startCapture, stopCapture } = await import('../recording-capture')
+    await startCapture('window:1', 'meeting-audio-only')
+
+    expect(getUserMediaMock).toHaveBeenCalledTimes(2)
+    expect(recorderMimeTypes).toEqual(['audio/webm;codecs=opus', 'audio/webm;codecs=opus'])
+    expect(segmentTimingCalls()).toEqual([
+      { type: 'mic', segmentIndex: 0, offsetMs: 0 },
+      { type: 'system', segmentIndex: 0, offsetMs: 0 }
+    ])
+
+    await stopCapture()
   })
 
   it('keeps a translation key when system audio is unavailable', async () => {
@@ -275,7 +285,7 @@ describe('recording-capture', () => {
     let getUserMediaCallCount = 0
     getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
       getUserMediaCallCount += 1
-      if (getUserMediaCallCount === 4) {
+      if (getUserMediaCallCount === 3) {
         return new Promise<MockMediaStream>((_, reject) => {
           recoveryReject = reject
         })
@@ -308,7 +318,7 @@ describe('recording-capture', () => {
     let getUserMediaCallCount = 0
     getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
       getUserMediaCallCount += 1
-      if (getUserMediaCallCount === 4) {
+      if (getUserMediaCallCount === 3) {
         return new Promise<MockMediaStream>((_, reject) => {
           recoveryReject = reject
         })
@@ -328,19 +338,19 @@ describe('recording-capture', () => {
     expect(useToastStore.getState().activeToast).toBeNull()
   })
 
-  it('does not show permission toasts during video capture recovery', async () => {
+  it('does not show permission toasts during audio capture recovery', async () => {
     const { startCapture, stopCapture } = await import('../recording-capture')
     const { useToastStore } = await import('../../stores/toast')
     const showToastSpy = vi.spyOn(useToastStore.getState(), 'showToast')
 
     useToastStore.setState({ activeToast: null })
 
-    let initialVideoTrack: MockTrack | null = null
+    let initialMicTrack: MockTrack | null = null
 
     getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
       const stream = createMockStreamForConstraints(constraints)
-      if (constraints.audio === false) {
-        initialVideoTrack = stream.getVideoTracks()[0] ?? null
+      if (!(constraints.audio && constraints.video)) {
+        initialMicTrack = stream.getAudioTracks()[0] ?? null
       }
       return Promise.resolve(stream)
     })
@@ -348,7 +358,7 @@ describe('recording-capture', () => {
     await startCapture('window:1', 'meeting-1')
     showToastSpy.mockClear()
 
-    initialVideoTrack?.stop()
+    initialMicTrack?.stop()
 
     await vi.advanceTimersByTimeAsync(15_000)
     await Promise.resolve()
@@ -364,7 +374,7 @@ describe('recording-capture', () => {
         category: 'recording',
         action: 'capture_recovery_recovered',
         details: expect.objectContaining({
-          reason: 'video:ended'
+          reason: 'mic:ended'
         })
       })
     )
@@ -372,27 +382,38 @@ describe('recording-capture', () => {
     await stopCapture()
   }, 20_000)
 
-  it('captures a terminal recovery failure after the final retry', async () => {
-    let currentVideoTrack: MockTrack | null = null
+  it('captures a terminal recovery failure after the final retry when recorder creation fails', async () => {
+    let currentMicTrack: MockTrack | null = null
+    let getUserMediaCallCount = 0
 
     getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
-      const callNumber = getUserMediaMock.mock.calls.length + 1
-      if (callNumber <= 3) {
-        const stream = createMockStreamForConstraints(constraints)
-        if (constraints.audio === false) {
-          currentVideoTrack = stream.getVideoTracks()[0] ?? null
-        }
-        return Promise.resolve(stream)
+      getUserMediaCallCount += 1
+      const stream = createMockStreamForConstraints(constraints)
+      if (getUserMediaCallCount <= 2 && !(constraints.audio && constraints.video)) {
+        currentMicTrack = stream.getAudioTracks()[0] ?? null
       }
-
-      return Promise.reject(new Error('route switch failed'))
+      return Promise.resolve(stream)
     })
 
-    const { startCapture } = await import('../recording-capture')
+    let failMicRecorder = false
+    vi.stubGlobal(
+      'MediaRecorder',
+      class extends MockMediaRecorder {
+        override start(): void {
+          if (failMicRecorder) {
+            throw new Error('route switch failed')
+          }
+          super.start()
+        }
+      }
+    )
+
+    const { isCapturing, startCapture } = await import('../recording-capture')
 
     await startCapture('window:1', 'meeting-1')
+    failMicRecorder = true
 
-    currentVideoTrack?.stop()
+    currentMicTrack?.stop()
 
     await vi.advanceTimersByTimeAsync(20_000)
     await Promise.resolve()
@@ -404,8 +425,7 @@ describe('recording-capture', () => {
         meetingId: 'meeting-1',
         sourceType: 'window',
         attemptCount: 4,
-        failureKind: 'degraded',
-        degradationPath: 'retries-exhausted'
+        failureKind: 'failed'
       })
     )
     expect(recordPersistentDiagnosticAction).toHaveBeenCalledWith(
@@ -414,21 +434,22 @@ describe('recording-capture', () => {
         action: 'capture_recovery_failed'
       })
     )
+    expect(isCapturing()).toBe(false)
   })
 
-  it('retries capture recovery after a transient device-switch failure', async () => {
-    let currentVideoTrack: MockTrack | null = null
+  it('retries capture recovery after a transient microphone failure', async () => {
+    let currentMicTrack: MockTrack | null = null
     let getUserMediaCallCount = 0
     getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
       getUserMediaCallCount += 1
-      if (getUserMediaCallCount <= 3) {
+      if (getUserMediaCallCount <= 2) {
         const stream = createMockStreamForConstraints(constraints)
-        if (constraints.audio === false) {
-          currentVideoTrack = stream.getVideoTracks()[0] ?? null
+        if (!(constraints.audio && constraints.video)) {
+          currentMicTrack = stream.getAudioTracks()[0] ?? null
         }
         return Promise.resolve(stream)
       }
-      if (getUserMediaCallCount === 4) {
+      if (getUserMediaCallCount === 3) {
         return Promise.reject(new Error('device route still switching'))
       }
       return Promise.resolve(createMockStreamForConstraints(constraints))
@@ -438,18 +459,21 @@ describe('recording-capture', () => {
 
     await startCapture('window:1', 'meeting-1')
 
-    currentVideoTrack?.stop()
+    currentMicTrack?.stop()
 
     await vi.advanceTimersByTimeAsync(2_250)
     await Promise.resolve()
 
-    expect(getUserMediaMock).toHaveBeenCalledTimes(5)
-    expect(consoleWarnSpy).toHaveBeenCalledWith(
-      'Video capture recovery attempt failed, retrying',
+    expect(getUserMediaMock).toHaveBeenCalledTimes(4)
+    expect(recordPersistentDiagnosticAction).toHaveBeenCalledWith(
       expect.objectContaining({
-        attempt: 1,
-        reason: 'video:ended',
-        error: 'device route still switching'
+        category: 'recording',
+        action: 'capture_recovery_waiting_for_routes',
+        details: expect.objectContaining({
+          attempt: 1,
+          reason: 'mic:ended',
+          missingSources: ['mic']
+        })
       })
     )
     expect(isCapturing()).toBe(true)
@@ -482,11 +506,11 @@ describe('recording-capture', () => {
     getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
       getUserMediaCallCount += 1
 
-      if (getUserMediaCallCount <= 3) {
+      if (getUserMediaCallCount <= 2) {
         return Promise.resolve(createMockStreamForConstraints(constraints))
       }
 
-      if (getUserMediaCallCount === 4) {
+      if (getUserMediaCallCount === 3) {
         return Promise.resolve(new MockMediaStream())
       }
 
@@ -503,7 +527,7 @@ describe('recording-capture', () => {
     await vi.advanceTimersByTimeAsync(2_250)
     await Promise.resolve()
 
-    expect(getUserMediaMock.mock.calls.length).toBeGreaterThan(3)
+    expect(getUserMediaMock.mock.calls.length).toBeGreaterThan(2)
     expect(recordPersistentDiagnosticAction).toHaveBeenCalledWith(
       expect.objectContaining({
         category: 'recording',
@@ -519,7 +543,7 @@ describe('recording-capture', () => {
     await stopCapture()
   }, 15_000)
 
-  it('recovers an ended mic track without restarting video capture', async () => {
+  it('recovers an ended mic track without restarting system audio capture', async () => {
     let initialMicStream: MockMediaStream | null = null
 
     getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
@@ -539,8 +563,8 @@ describe('recording-capture', () => {
     await vi.advanceTimersByTimeAsync(2_250)
     await Promise.resolve()
 
-    expect(getUserMediaMock).toHaveBeenCalledTimes(4)
-    expect(getUserMediaMock.mock.calls[3]?.[0]).toEqual({
+    expect(getUserMediaMock).toHaveBeenCalledTimes(3)
+    expect(getUserMediaMock.mock.calls[2]?.[0]).toEqual({
       audio: { echoCancellation: true, noiseSuppression: true }
     })
     expect(recordPersistentDiagnosticAction).toHaveBeenCalledWith(
@@ -612,8 +636,8 @@ describe('recording-capture', () => {
     await vi.advanceTimersByTimeAsync(750)
     await Promise.resolve()
 
-    expect(getUserMediaMock).toHaveBeenCalledTimes(4)
-    expect(getUserMediaMock.mock.calls[3]?.[0]).toEqual({
+    expect(getUserMediaMock).toHaveBeenCalledTimes(3)
+    expect(getUserMediaMock.mock.calls[2]?.[0]).toEqual({
       audio: { echoCancellation: true, noiseSuppression: true }
     })
     expect(recordPersistentDiagnosticAction).toHaveBeenCalledWith(
@@ -677,8 +701,8 @@ describe('recording-capture', () => {
     await vi.advanceTimersByTimeAsync(750)
     await Promise.resolve()
 
-    expect(getUserMediaMock).toHaveBeenCalledTimes(4)
-    expect(getUserMediaMock.mock.calls[3]?.[0]).toEqual({
+    expect(getUserMediaMock).toHaveBeenCalledTimes(3)
+    expect(getUserMediaMock.mock.calls[2]?.[0]).toEqual({
       audio: { echoCancellation: true, noiseSuppression: true }
     })
     expect(recordPersistentDiagnosticAction).toHaveBeenCalledWith(
@@ -732,7 +756,7 @@ describe('recording-capture', () => {
     getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
       getUserMediaCallCount += 1
 
-      if (getUserMediaCallCount <= 3) {
+      if (getUserMediaCallCount <= 2) {
         return Promise.resolve(createMockStreamForConstraints(constraints))
       }
 
@@ -797,12 +821,8 @@ describe('recording-capture', () => {
     getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
       getUserMediaCallCount += 1
 
-      if (getUserMediaCallCount <= 3) {
+      if (getUserMediaCallCount <= 2) {
         return Promise.resolve(createMockStreamForConstraints(constraints))
-      }
-
-      if (constraints.audio === false) {
-        return Promise.resolve(new MockMediaStream([new MockTrack('video')]))
       }
 
       if (constraints.audio && constraints.video) {
@@ -845,126 +865,33 @@ describe('recording-capture', () => {
     await stopCapture()
   })
 
-  it('stops video recovery spirals after consecutive cycles and continues audio-only', async () => {
-    let currentVideoTrack: MockTrack | null = null
+  it('does not burn segment indices on failed audio recovery attempts', async () => {
+    let currentMicTrack: MockTrack | null = null
     let recoveryPhase: 'idle' | 'recovering' = 'idle'
-    let recoveryVideoAttempt = 0
-    let completedVideoRecoveries = 0
+    let recoveryMicAttempt = 0
+    let getUserMediaCallCount = 0
 
     getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
-      const callNumber = getUserMediaMock.mock.calls.length + 1
+      getUserMediaCallCount += 1
 
-      if (callNumber <= 3) {
+      if (getUserMediaCallCount <= 2) {
         const stream = createMockStreamForConstraints(constraints)
-        if (constraints.audio === false) {
-          currentVideoTrack = stream.getVideoTracks()[0] ?? null
+        if (!(constraints.audio && constraints.video)) {
+          currentMicTrack = stream.getAudioTracks()[0] ?? null
         }
         return Promise.resolve(stream)
       }
 
-      if (constraints.audio === false && recoveryPhase === 'recovering') {
-        recoveryVideoAttempt += 1
-        if (recoveryVideoAttempt <= 3) {
-          return Promise.reject(new Error('AbortError: Timeout starting video source'))
+      if (!(constraints.audio && constraints.video) && recoveryPhase === 'recovering') {
+        recoveryMicAttempt += 1
+        if (recoveryMicAttempt <= 3) {
+          return Promise.reject(new Error('AbortError: Timeout starting mic source'))
         }
 
         recoveryPhase = 'idle'
-        recoveryVideoAttempt = 0
-        completedVideoRecoveries += 1
-        const stream = new MockMediaStream([new MockTrack('video')])
-        currentVideoTrack = stream.getVideoTracks()[0] ?? null
-        return Promise.resolve(stream)
-      }
-
-      return Promise.resolve(createMockStreamForConstraints(constraints))
-    })
-
-    const { isCapturing, setVideoDisabledHandler, startCapture, stopCapture } =
-      await import('../recording-capture')
-    const videoDisabledHandler = vi.fn().mockResolvedValue(undefined)
-    setVideoDisabledHandler(videoDisabledHandler)
-
-    await startCapture('window:1', 'meeting-spiral', 'Zoom Meeting')
-
-    const triggerVideoEndedRecovery = async (): Promise<void> => {
-      recoveryPhase = 'recovering'
-      recoveryVideoAttempt = 0
-      currentVideoTrack?.stop()
-      await vi.advanceTimersByTimeAsync(15_000)
-      await Promise.resolve()
-    }
-
-    await triggerVideoEndedRecovery()
-    await triggerVideoEndedRecovery()
-    await triggerVideoEndedRecovery()
-
-    expect(completedVideoRecoveries).toBe(3)
-
-    const videoRecoveryStartedCalls = recordPersistentDiagnosticAction.mock.calls.filter(
-      ([payload]) =>
-        payload.action === 'capture_recovery_started' &&
-        String(payload.details?.reason).startsWith('video:')
-    )
-    expect(videoRecoveryStartedCalls).toHaveLength(3)
-
-    recordPersistentDiagnosticAction.mockClear()
-    getUserMediaMock.mockClear()
-
-    await triggerVideoEndedRecovery()
-
-    expect(getUserMediaMock).not.toHaveBeenCalled()
-    expect(recordPersistentDiagnosticAction).toHaveBeenCalledWith(
-      expect.objectContaining({
-        category: 'recording',
-        action: 'capture_video_disabled_after_repeated_recovery'
-      })
-    )
-    expect(videoDisabledHandler).toHaveBeenCalledOnce()
-    expect(videoDisabledHandler).toHaveBeenCalledWith('meeting-spiral')
-    expect(captureRecordingRecoveryFailure).toHaveBeenCalledTimes(1)
-    expect(captureRecordingRecoveryFailure).toHaveBeenCalledWith(
-      expect.objectContaining({
-        message: expect.stringMatching(/audio-only/i)
-      }),
-      expect.objectContaining({
-        meetingId: 'meeting-spiral',
-        failureKind: 'degraded',
-        attemptCount: 3,
-        degradationPath: 'consecutive-recoveries'
-      })
-    )
-    expect(isCapturing()).toBe(true)
-
-    setVideoDisabledHandler(null)
-    await stopCapture()
-  }, 120_000)
-
-  it('does not burn segment indices on failed video recovery attempts', async () => {
-    let currentVideoTrack: MockTrack | null = null
-    let recoveryPhase: 'idle' | 'recovering' = 'idle'
-    let recoveryVideoAttempt = 0
-
-    getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
-      const callNumber = getUserMediaMock.mock.calls.length + 1
-
-      if (callNumber <= 3) {
-        const stream = createMockStreamForConstraints(constraints)
-        if (constraints.audio === false) {
-          currentVideoTrack = stream.getVideoTracks()[0] ?? null
-        }
-        return Promise.resolve(stream)
-      }
-
-      if (constraints.audio === false && recoveryPhase === 'recovering') {
-        recoveryVideoAttempt += 1
-        if (recoveryVideoAttempt <= 3) {
-          return Promise.reject(new Error('AbortError: Timeout starting video source'))
-        }
-
-        recoveryPhase = 'idle'
-        recoveryVideoAttempt = 0
-        const stream = new MockMediaStream([new MockTrack('video')])
-        currentVideoTrack = stream.getVideoTracks()[0] ?? null
+        recoveryMicAttempt = 0
+        const stream = new MockMediaStream([new MockTrack('audio')], { signalLevel: 12 })
+        currentMicTrack = stream.getAudioTracks()[0] ?? null
         return Promise.resolve(stream)
       }
 
@@ -976,8 +903,8 @@ describe('recording-capture', () => {
     await startCapture('window:1', 'meeting-indices', 'Zoom Meeting')
 
     recoveryPhase = 'recovering'
-    recoveryVideoAttempt = 0
-    currentVideoTrack?.stop()
+    recoveryMicAttempt = 0
+    currentMicTrack?.stop()
 
     await vi.advanceTimersByTimeAsync(15_000)
     await Promise.resolve()
@@ -1000,31 +927,32 @@ describe('recording-capture', () => {
     await stopCapture()
   }, 30_000)
 
-  it('keeps live audio recorders running while video recovery retries', async () => {
-    let currentVideoTrack: MockTrack | null = null
+  it('keeps system audio running while mic recovery retries', async () => {
+    let currentMicTrack: MockTrack | null = null
     let recoveryPhase: 'idle' | 'recovering' = 'idle'
-    let recoveryVideoAttempt = 0
+    let recoveryMicAttempt = 0
+    let getUserMediaCallCount = 0
 
     getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
-      const callNumber = getUserMediaMock.mock.calls.length + 1
+      getUserMediaCallCount += 1
 
-      if (callNumber <= 3) {
+      if (getUserMediaCallCount <= 2) {
         const stream = createMockStreamForConstraints(constraints)
-        if (constraints.audio === false) {
-          currentVideoTrack = stream.getVideoTracks()[0] ?? null
+        if (!(constraints.audio && constraints.video)) {
+          currentMicTrack = stream.getAudioTracks()[0] ?? null
         }
         return Promise.resolve(stream)
       }
 
-      if (constraints.audio === false && recoveryPhase === 'recovering') {
-        recoveryVideoAttempt += 1
-        if (recoveryVideoAttempt <= 3) {
-          return Promise.reject(new Error('AbortError: Timeout starting video source'))
+      if (!(constraints.audio && constraints.video) && recoveryPhase === 'recovering') {
+        recoveryMicAttempt += 1
+        if (recoveryMicAttempt <= 3) {
+          return Promise.reject(new Error('AbortError: Timeout starting mic source'))
         }
 
         recoveryPhase = 'idle'
-        const stream = new MockMediaStream([new MockTrack('video')])
-        currentVideoTrack = stream.getVideoTracks()[0] ?? null
+        const stream = new MockMediaStream([new MockTrack('audio')], { signalLevel: 12 })
+        currentMicTrack = stream.getAudioTracks()[0] ?? null
         return Promise.resolve(stream)
       }
 
@@ -1034,87 +962,35 @@ describe('recording-capture', () => {
     const { isCapturing, startCapture, stopCapture } = await import('../recording-capture')
 
     await startCapture('window:1', 'meeting-audio-keep', 'Slack')
-    const audioCallsAfterStart = getUserMediaMock.mock.calls.filter(([{ audio, video }]) => {
-      return audio !== false && Boolean(audio || video)
-    }).length
-    expect(segmentTimingCalls().filter((entry) => entry.type !== 'video')).toEqual([
+    const systemCallsAfterStart = getUserMediaMock.mock.calls.filter(([{ audio, video }]) =>
+      Boolean(audio && video)
+    ).length
+    expect(segmentTimingCalls()).toEqual([
       { type: 'mic', segmentIndex: 0, offsetMs: 0 },
       { type: 'system', segmentIndex: 0, offsetMs: 0 }
     ])
 
     recoveryPhase = 'recovering'
-    currentVideoTrack?.stop()
+    currentMicTrack?.stop()
     await vi.advanceTimersByTimeAsync(15_000)
     await Promise.resolve()
 
-    const audioCallsAfterRecovery = getUserMediaMock.mock.calls.filter(([{ audio, video }]) => {
-      return audio !== false && Boolean(audio || video)
-    }).length
-    expect(audioCallsAfterRecovery).toBe(audioCallsAfterStart)
-    expect(segmentTimingCalls().filter((entry) => entry.type !== 'video')).toEqual([
+    const systemCallsAfterRecovery = getUserMediaMock.mock.calls.filter(([{ audio, video }]) =>
+      Boolean(audio && video)
+    ).length
+    expect(systemCallsAfterRecovery).toBe(systemCallsAfterStart)
+    expect(segmentTimingCalls()).toEqual([
       { type: 'mic', segmentIndex: 0, offsetMs: 0 },
-      { type: 'system', segmentIndex: 0, offsetMs: 0 }
+      { type: 'system', segmentIndex: 0, offsetMs: 0 },
+      { type: 'mic', segmentIndex: 1, offsetMs: expect.any(Number) }
     ])
     expect(isCapturing()).toBe(true)
 
     await stopCapture()
   }, 30_000)
 
-  it('recovers a mic that dies during video recovery retries', async () => {
-    let currentVideoTrack: MockTrack | null = null
-    let currentMicTrack: MockTrack | null = null
-    let recoveryPhase: 'idle' | 'recovering' = 'idle'
-    let recoveryVideoAttempt = 0
-
-    getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
-      const stream = createMockStreamForConstraints(constraints)
-      if (constraints.audio === false) {
-        if (recoveryPhase === 'recovering') {
-          recoveryVideoAttempt += 1
-          if (recoveryVideoAttempt <= 1) {
-            return Promise.reject(new Error('AbortError: Timeout starting video source'))
-          }
-        }
-        currentVideoTrack = stream.getVideoTracks()[0] ?? null
-        return Promise.resolve(stream)
-      }
-
-      if (!(constraints.audio && constraints.video)) {
-        currentMicTrack = stream.getAudioTracks()[0] ?? null
-      }
-      return Promise.resolve(stream)
-    })
-
-    const { isCapturing, startCapture, stopCapture } = await import('../recording-capture')
-
-    await startCapture('window:1', 'meeting-mic-during-video', 'Zoom Meeting')
-    expect(
-      getUserMediaMock.mock.calls.filter(([{ audio, video }]) => audio !== false && !video)
-    ).toHaveLength(1)
-
-    recoveryPhase = 'recovering'
-    currentVideoTrack?.stop()
-    await vi.advanceTimersByTimeAsync(800)
-    await Promise.resolve()
-    currentMicTrack?.stop()
-
-    await vi.advanceTimersByTimeAsync(20_000)
-    await Promise.resolve()
-
-    expect(
-      getUserMediaMock.mock.calls.filter(([{ audio, video }]) => audio !== false && !video)
-    ).toHaveLength(2)
-    expect(currentMicTrack?.readyState).toBe('live')
-    expect(isCapturing()).toBe(true)
-
-    await stopCapture()
-  }, 30_000)
-
-  it('anchors later audio recovery offsets to the original meeting start after video recovery', async () => {
-    let currentVideoTrack: MockTrack | null = null
+  it('anchors later audio recovery offsets to the original meeting start', async () => {
     let currentMicGroupId = 'mic-default'
-    let recoveryPhase: 'idle' | 'recovering' = 'idle'
-    let recoveryVideoAttempt = 0
 
     const mediaDevices = navigator.mediaDevices as MediaDevices & {
       enumerateDevices: ReturnType<typeof vi.fn>
@@ -1134,41 +1010,10 @@ describe('recording-capture', () => {
       }
     ])
 
-    getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
-      const callNumber = getUserMediaMock.mock.calls.length + 1
-
-      if (callNumber <= 3) {
-        const stream = createMockStreamForConstraints(constraints)
-        if (constraints.audio === false) {
-          currentVideoTrack = stream.getVideoTracks()[0] ?? null
-        }
-        return Promise.resolve(stream)
-      }
-
-      if (constraints.audio === false && recoveryPhase === 'recovering') {
-        recoveryVideoAttempt += 1
-        if (recoveryVideoAttempt <= 3) {
-          return Promise.reject(new Error('AbortError: Timeout starting video source'))
-        }
-
-        recoveryPhase = 'idle'
-        const stream = new MockMediaStream([new MockTrack('video')])
-        currentVideoTrack = stream.getVideoTracks()[0] ?? null
-        return Promise.resolve(stream)
-      }
-
-      return Promise.resolve(createMockStreamForConstraints(constraints))
-    })
-
     const { startCapture, stopCapture } = await import('../recording-capture')
 
     await startCapture('window:1', 'meeting-origin', 'Slack')
-    await vi.advanceTimersByTimeAsync(50_000)
-
-    recoveryPhase = 'recovering'
-    currentVideoTrack?.stop()
-    await vi.advanceTimersByTimeAsync(15_000)
-    await Promise.resolve()
+    await vi.advanceTimersByTimeAsync(65_000)
 
     currentMicGroupId = 'mic-switched'
     deviceChangeListeners.forEach((listener) => listener())
@@ -1186,325 +1031,46 @@ describe('recording-capture', () => {
     await stopCapture()
   }, 30_000)
 
-  it('saves video segment timings for the initial segment and after video recovery', async () => {
-    let currentVideoTrack: MockTrack | null = null
-    let recoveryPhase: 'idle' | 'recovering' = 'idle'
+  it('continues with system audio and reports degraded when mic never returns', async () => {
+    let currentMicTrack: MockTrack | null = null
 
     getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
       const stream = createMockStreamForConstraints(constraints)
-      if (constraints.audio === false) {
-        currentVideoTrack = stream.getVideoTracks()[0] ?? null
-      }
-      if (recoveryPhase === 'recovering' && constraints.audio === false) {
-        recoveryPhase = 'idle'
-      }
-      return Promise.resolve(stream)
-    })
-
-    const { startCapture, stopCapture } = await import('../recording-capture')
-
-    await startCapture('window:1', 'meeting-video-timing', 'Slack')
-    expect(segmentTimingCalls()).toContainEqual({ type: 'video', segmentIndex: 0, offsetMs: 0 })
-
-    await vi.advanceTimersByTimeAsync(50_000)
-    recoveryPhase = 'recovering'
-    currentVideoTrack?.stop()
-    await vi.advanceTimersByTimeAsync(15_000)
-    await Promise.resolve()
-
-    const recoveredVideo = segmentTimingCalls().find(
-      (entry) => entry.type === 'video' && entry.segmentIndex > 0
-    )
-    expect(recoveredVideo?.offsetMs).toBeGreaterThanOrEqual(50_000)
-    const endedOriginal = segmentEndCalls().find(
-      (entry) => entry.type === 'video' && entry.segmentIndex === 0
-    )
-    expect(endedOriginal?.endOffsetMs).toBeGreaterThanOrEqual(50_000)
-    expect(endedOriginal?.endOffsetMs).toBeLessThanOrEqual(recoveredVideo?.offsetMs ?? -1)
-
-    await stopCapture()
-  }, 30_000)
-
-  it('writes one video segment end when a normal recording stops', async () => {
-    const { startCapture, stopCapture } = await import('../recording-capture')
-
-    await startCapture('window:1', 'meeting-normal-end', 'Slack')
-    await vi.advanceTimersByTimeAsync(10_000)
-    await stopCapture()
-
-    expect(segmentEndCalls().filter((entry) => entry.type === 'video')).toEqual([
-      expect.objectContaining({ type: 'video', segmentIndex: 0, endOffsetMs: expect.any(Number) })
-    ])
-    expect(segmentEndCalls()[0]?.endOffsetMs).toBeGreaterThanOrEqual(10_000)
-  }, 30_000)
-
-  it('writes the disabled video end once and does not rewrite it on later stop', async () => {
-    let currentVideoTrack: MockTrack | null = null
-    let started = false
-
-    getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
-      if (!started) {
-        const stream = createMockStreamForConstraints(constraints)
-        if (constraints.audio === false) {
-          currentVideoTrack = stream.getVideoTracks()[0] ?? null
+      if (!(constraints.audio && constraints.video)) {
+        if (getUserMediaMock.mock.calls.length > 2) {
+          return Promise.reject(new Error('NotReadableError: Could not start audio source'))
         }
+        currentMicTrack = stream.getAudioTracks()[0] ?? null
         return Promise.resolve(stream)
       }
 
-      return Promise.reject(new Error('NotReadableError: Could not start video source'))
-    })
-
-    const { setVideoDisabledHandler, startCapture, stopCapture } = await import(
-      '../recording-capture'
-    )
-    setVideoDisabledHandler(vi.fn().mockResolvedValue(undefined))
-
-    await startCapture('window:1', 'meeting-end-once', 'Zoom Meeting')
-    started = true
-    currentVideoTrack?.stop()
-    await vi.advanceTimersByTimeAsync(20_000)
-    await Promise.resolve()
-
-    const endsAfterFallback = segmentEndCalls().filter(
-      (entry) => entry.type === 'video' && entry.segmentIndex === 0
-    )
-    expect(endsAfterFallback).toHaveLength(1)
-
-    setVideoDisabledHandler(null)
-    await stopCapture()
-
-    expect(
-      segmentEndCalls().filter((entry) => entry.type === 'video' && entry.segmentIndex === 0)
-    ).toHaveLength(1)
-  }, 30_000)
-
-  it('records the video end from the recorder stop event when the track ends before recovery runs', async () => {
-    const recorders: MockMediaRecorder[] = []
-    class TrackingMediaRecorder extends MockMediaRecorder {
-      constructor(stream: MockMediaStream, options?: MediaRecorderOptions) {
-        super(stream, options)
-        recorders.push(this)
-      }
-    }
-    vi.stubGlobal('MediaRecorder', TrackingMediaRecorder)
-
-    let currentVideoTrack: MockTrack | null = null
-    getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
-      const stream = createMockStreamForConstraints(constraints)
-      if (constraints.audio === false) {
-        currentVideoTrack = stream.getVideoTracks()[0] ?? null
-      }
       return Promise.resolve(stream)
     })
 
-    const { startCapture, stopCapture } = await import('../recording-capture')
+    const { isCapturing, startCapture, stopCapture } = await import('../recording-capture')
 
-    await startCapture('window:1', 'meeting-auto-stop', 'Slack')
-    await vi.advanceTimersByTimeAsync(40_000)
-
-    // Chromium stops the video recorder by itself when its only track ends.
-    const videoRecorder = recorders[0]
-    videoRecorder.state = 'inactive'
-    videoRecorder.dispatchEvent(new Event('stop'))
-    currentVideoTrack?.stop()
-
-    await vi.advanceTimersByTimeAsync(15_000)
-    await Promise.resolve()
-
-    const videoEnds = segmentEndCalls().filter((entry) => entry.type === 'video')
-    const firstEnds = videoEnds.filter((entry) => entry.segmentIndex === 0)
-    expect(firstEnds).toHaveLength(1)
-    expect(firstEnds[0]?.endOffsetMs).toBeGreaterThanOrEqual(40_000)
-    expect(firstEnds[0]?.endOffsetMs).toBeLessThan(40_500)
-    expect(segmentTimingCalls()).toContainEqual(
-      expect.objectContaining({ type: 'video', segmentIndex: 1 })
-    )
-
-    await stopCapture()
-
-    // Exactly one end per video segment after the final stop as well.
-    const finalEnds = segmentEndCalls().filter((entry) => entry.type === 'video')
-    expect(finalEnds.map((entry) => entry.segmentIndex).sort()).toEqual([0, 1])
-  }, 30_000)
-
-  it('writes exactly one end per video segment across recovery and a normal stop', async () => {
-    let currentVideoTrack: MockTrack | null = null
-    getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
-      const stream = createMockStreamForConstraints(constraints)
-      if (constraints.audio === false) {
-        currentVideoTrack = stream.getVideoTracks()[0] ?? null
-      }
-      return Promise.resolve(stream)
-    })
-
-    const { startCapture, stopCapture } = await import('../recording-capture')
-
-    await startCapture('window:1', 'meeting-one-end-each', 'Slack')
-    await vi.advanceTimersByTimeAsync(10_000)
-    currentVideoTrack?.stop()
-    await vi.advanceTimersByTimeAsync(15_000)
-    await stopCapture()
-
-    const indices = segmentEndCalls()
-      .filter((entry) => entry.type === 'video')
-      .map((entry) => entry.segmentIndex)
-      .sort()
-    expect(indices).toEqual([0, 1])
-  }, 30_000)
-
-  it('records the video end from when the recorder stopped, not after failed retry delays', async () => {
-    let currentVideoTrack: MockTrack | null = null
-    let started = false
-
-    getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
-      if (!started) {
-        const stream = createMockStreamForConstraints(constraints)
-        if (constraints.audio === false) {
-          currentVideoTrack = stream.getVideoTracks()[0] ?? null
-        }
-        return Promise.resolve(stream)
-      }
-
-      return Promise.reject(new Error('NotReadableError: Could not start video source'))
-    })
-
-    const { setVideoDisabledHandler, startCapture, stopCapture } = await import(
-      '../recording-capture'
-    )
-    setVideoDisabledHandler(vi.fn().mockResolvedValue(undefined))
-
-    await startCapture('window:1', 'meeting-end-time', 'Zoom Meeting')
-    started = true
-    await vi.advanceTimersByTimeAsync(50_000)
-    currentVideoTrack?.stop()
+    await startCapture('window:1', 'meeting-degraded-mic', 'Zoom Meeting')
+    currentMicTrack?.stop()
     await vi.advanceTimersByTimeAsync(20_000)
     await Promise.resolve()
 
-    const videoEnds = segmentEndCalls().filter(
-      (entry) => entry.type === 'video' && entry.segmentIndex === 0
-    )
-    expect(videoEnds).toHaveLength(1)
-    expect(videoEnds[0]?.endOffsetMs).toBeGreaterThanOrEqual(50_000)
-    expect(videoEnds[0]?.endOffsetMs).toBeLessThan(55_000)
-
-    setVideoDisabledHandler(null)
-    await stopCapture()
-  }, 30_000)
-
-  it('falls back to audio-only after terminal video recovery failure instead of leaving a zombie', async () => {
-    let currentVideoTrack: MockTrack | null = null
-
-    let started = false
-    getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
-      if (!started) {
-        const stream = createMockStreamForConstraints(constraints)
-        if (constraints.audio === false) {
-          currentVideoTrack = stream.getVideoTracks()[0] ?? null
-        }
-        return Promise.resolve(stream)
-      }
-
-      return Promise.reject(new Error('NotReadableError: Could not start video source'))
-    })
-
-    const { isCapturing, setVideoDisabledHandler, startCapture, stopCapture } =
-      await import('../recording-capture')
-    const videoDisabledHandler = vi.fn().mockResolvedValue(undefined)
-    setVideoDisabledHandler(videoDisabledHandler)
-
-    await startCapture('window:1', 'meeting-zombie', 'Zoom Meeting')
-    started = true
-
-    currentVideoTrack?.stop()
-
-    await vi.advanceTimersByTimeAsync(20_000)
-    await Promise.resolve()
-
-    expect(recordPersistentDiagnosticAction).toHaveBeenCalledWith(
-      expect.objectContaining({
-        category: 'recording',
-        action: 'capture_recovery_failed'
-      })
-    )
-    expect(recordPersistentDiagnosticAction).toHaveBeenCalledWith(
-      expect.objectContaining({
-        category: 'recording',
-        action: 'capture_video_disabled_after_repeated_recovery'
-      })
-    )
     expect(captureRecordingRecoveryFailure).toHaveBeenCalledTimes(1)
     expect(captureRecordingRecoveryFailure).toHaveBeenCalledWith(
       expect.objectContaining({
-        message: expect.stringMatching(/audio-only/i),
-        cause: expect.objectContaining({
-          message: 'NotReadableError: Could not start video source'
-        })
+        message: 'Capture recovery completed with missing audio sources: mic'
       }),
       expect.objectContaining({
-        meetingId: 'meeting-zombie',
+        meetingId: 'meeting-degraded-mic',
         failureKind: 'degraded',
         attemptCount: 4,
-        degradationPath: 'retries-exhausted'
+        missingSources: ['mic']
       })
     )
-    expect(videoDisabledHandler).toHaveBeenCalledWith('meeting-zombie')
-    expect(segmentEndCalls()).toContainEqual(
-      expect.objectContaining({ type: 'video', segmentIndex: 0 })
-    )
     expect(isCapturing()).toBe(true)
-    expect(segmentTimingCalls().filter((entry) => entry.type !== 'video')).toEqual([
-      { type: 'mic', segmentIndex: 0, offsetMs: 0 },
-      { type: 'system', segmentIndex: 0, offsetMs: 0 }
-    ])
-
-    setVideoDisabledHandler(null)
     await stopCapture()
   }, 30_000)
 
-  it('sends one failed Sentry event when video recovery is abandoned without live audio', async () => {
-    let currentVideoTrack: MockTrack | null = null
-    const audioTracks: MockTrack[] = []
-
-    getUserMediaMock.mockImplementation((constraints: MediaStreamConstraints) => {
-      const stream = createMockStreamForConstraints(constraints)
-      if (constraints.audio === false) {
-        currentVideoTrack = stream.getVideoTracks()[0] ?? null
-        if (getUserMediaMock.mock.calls.length > 3) {
-          return Promise.reject(new Error('NotReadableError: Could not start video source'))
-        }
-        return Promise.resolve(stream)
-      }
-
-      audioTracks.push(...stream.getAudioTracks())
-      return Promise.resolve(stream)
-    })
-
-    const { isCapturing, startCapture } = await import('../recording-capture')
-
-    await startCapture('window:1', 'meeting-abandon', 'Zoom Meeting')
-    currentVideoTrack?.stop()
-    await vi.advanceTimersByTimeAsync(800)
-    await Promise.resolve()
-    audioTracks.forEach((track) => track.stop())
-
-    await vi.advanceTimersByTimeAsync(20_000)
-    await Promise.resolve()
-
-    expect(captureRecordingRecoveryFailure).toHaveBeenCalledTimes(1)
-    expect(captureRecordingRecoveryFailure).toHaveBeenCalledWith(
-      expect.objectContaining({
-        message: 'NotReadableError: Could not start video source'
-      }),
-      expect.objectContaining({
-        meetingId: 'meeting-abandon',
-        failureKind: 'failed',
-        attemptCount: 4
-      })
-    )
-    expect(isCapturing()).toBe(false)
-  }, 30_000)
-
-  it('skips full recovery for devicechange when audio routes are unchanged and video is healthy', async () => {
+  it('skips full recovery for devicechange when audio routes are unchanged', async () => {
     const { isCapturing, startCapture, stopCapture } = await import('../recording-capture')
 
     await startCapture('window:1', 'meeting-devicechange', 'Zoom Meeting')
@@ -1673,7 +1239,7 @@ describe('recording-capture', () => {
       }
 
       override start(): void {
-        if (this.mimeType === 'video/webm;codecs=vp9') {
+        if (this.mimeType === 'audio/webm;codecs=opus') {
           throw new Error('encoder unavailable')
         }
         super.start()
@@ -1685,9 +1251,11 @@ describe('recording-capture', () => {
     const { isCapturing, startCapture, stopCapture } = await import('../recording-capture')
 
     await expect(startCapture('window:1', 'meeting-1')).resolves.toBeUndefined()
-    expect(recorderMimeTypes.filter((mimeType) => mimeType.startsWith('video/'))).toEqual([
-      'video/webm;codecs=vp9',
-      'video/webm;codecs=vp8'
+    expect(recorderMimeTypes.filter((mimeType) => mimeType.startsWith('audio/'))).toEqual([
+      'audio/webm;codecs=opus',
+      'audio/webm',
+      'audio/webm;codecs=opus',
+      'audio/webm'
     ])
     expect(isCapturing()).toBe(true)
 

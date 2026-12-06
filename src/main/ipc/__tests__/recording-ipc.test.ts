@@ -15,7 +15,12 @@ import {
 } from '../recording-ipc'
 import { matchCalendarEvent, readMetadata } from '../../services/calendar-matcher'
 import { renameWithRetry, replaceFileWithRetry } from '../../services/file-operation-retry'
-import { decryptFileToTemp, encryptJSON, isEncrypted } from '../../services/crypto'
+import {
+  decryptFileToTemp,
+  encryptFileInPlace,
+  encryptJSON,
+  isEncrypted
+} from '../../services/crypto'
 import type { CalendarEvent, MeetingMetadata } from '../../../shared/types'
 
 const {
@@ -2462,6 +2467,27 @@ describe.runIf(process.platform !== 'win32')(
           await fsp.rm(baseDir, { recursive: true, force: true })
         }
       })
+    })
+
+    it('builds and encrypts audio.webm playback mix for audio-only dual-source recordings', async () => {
+      const { baseDir, meetingDir } = await setupMeeting({
+        'mic.webm': 'original-mic',
+        'system.webm': 'original-system'
+      })
+      try {
+        const { recording, enqueue } = registerForRecovery(baseDir)
+        await recording.recoverInterruptedRecordings()
+
+        const names = await fsp.readdir(meetingDir)
+        expect(names).toContain('audio.webm')
+        expect(names).not.toContain('screen.webm')
+        expect(names).not.toContain('audio-merged-tmp.webm')
+        expect(names).not.toContain('audio-seekable-tmp.webm')
+        expect(enqueue).toHaveBeenCalledWith('meeting-disk-full')
+        expect(encryptFileInPlace).toHaveBeenCalledWith(path.join(meetingDir, 'audio.webm'))
+      } finally {
+        await fsp.rm(baseDir, { recursive: true, force: true })
+      }
     })
   }
 )

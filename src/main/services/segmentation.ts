@@ -4,6 +4,7 @@ import { join } from 'path'
 import { freemem, totalmem } from 'os'
 import { LOW_SPEC_MAC_OLLAMA_MODEL } from '../../shared/constants'
 import type {
+  AiEngine,
   MeetingSegments,
   Transcript,
   SegmentationActivity,
@@ -12,6 +13,7 @@ import type {
   SegmentationStatusPayload
 } from '../../shared/types'
 import type { LLMProvider } from './llm'
+import { checkCodexCliStatus } from './codex-cli'
 import {
   formatNotesWriterTranscript,
   getDevNotesModelOverride,
@@ -213,7 +215,8 @@ export class SegmentationService {
     private getWindowsProcessingProfile: (() => WindowsProcessingProfile | null) | null = null,
     private getEffectiveWindowsProcessingProfile:
       | (() => Promise<WindowsProcessingProfile | null>)
-      | null = null
+      | null = null,
+    private getAiEngine: () => AiEngine = () => 'ollama'
   ) {}
 
   private interactiveHolds = 0
@@ -585,6 +588,7 @@ export class SegmentationService {
       return
     }
 
+    const usingCodex = this.getAiEngine() === 'codex'
     this.activeStatus = 'downloading-model'
     this.broadcastStatus(meetingId, 'downloading-model')
     const resumingInteractiveJob = this.interactiveResumeJobs.delete(meetingId)
@@ -599,7 +603,9 @@ export class SegmentationService {
       this.getWindowsProcessingProfile?.()?.id === 'win-gpu' &&
       !getDevNotesModelOverride() &&
       healthyWindowsMemory
-    if (retainingResumeRunners || retainingInteractiveGpuRunners) {
+    if (usingCodex) {
+      // Codex CLI runs out-of-process and manages its own model/context.
+    } else if (retainingResumeRunners || retainingInteractiveGpuRunners) {
       // This is the same interrupted job, not a new profile/session. Reaping
       // here would evict both healthy writer and embedding runners after every
       // answer and turn the next follow-up into another cold model load.
@@ -613,17 +619,25 @@ export class SegmentationService {
     } else {
       this.reapNotesRunners('before-notes-profile', meetingId)
     }
-    const macProcessingProfile =
-      (await this.getEffectiveMacProcessingProfile?.()) ?? this.getMacProcessingProfile?.()
-    const windowsProcessingProfile =
-      (await this.getEffectiveWindowsProcessingProfile?.()) ?? this.getWindowsProcessingProfile?.()
-    const preferredModel =
-      getDevNotesModelOverride() ??
-      macProcessingProfile?.notesModel ??
-      windowsProcessingProfile?.notesModel
+    const macProcessingProfile = usingCodex
+      ? null
+      : ((await this.getEffectiveMacProcessingProfile?.()) ?? this.getMacProcessingProfile?.())
+    const windowsProcessingProfile = usingCodex
+      ? null
+      : ((await this.getEffectiveWindowsProcessingProfile?.()) ??
+        this.getWindowsProcessingProfile?.())
+    const preferredModel = usingCodex
+      ? undefined
+      : (getDevNotesModelOverride() ??
+        macProcessingProfile?.notesModel ??
+        windowsProcessingProfile?.notesModel)
     const preparesJobModel =
-      process.platform === 'win32' && this.ollamaManager.prepareModelForGeneration != null
-    if (macProcessingProfile) {
+      !usingCodex &&
+      process.platform === 'win32' &&
+      this.ollamaManager.prepareModelForGeneration != null
+    if (usingCodex) {
+      this.lastAppliedMacModel = null
+    } else if (macProcessingProfile) {
       const currentModel = this.llmProvider.getModel?.()
       if (currentModel && currentModel !== this.lastAppliedMacModel) {
         this.baselineLlmModel = currentModel
@@ -665,8 +679,12 @@ export class SegmentationService {
       this.llmProvider.setLowMemoryMode?.(false)
       this.lastAppliedMacModel = null
     }
-    const notesAccelerator = this.ollamaManager.getNotesAccelerator?.() ?? null
-    if (notesAccelerator === 'vulkan') {
+    const notesAccelerator = usingCodex
+      ? null
+      : (this.ollamaManager.getNotesAccelerator?.() ?? null)
+    if (usingCodex) {
+      this.llmProvider.setVramConstrainedContext?.(false)
+    } else if (notesAccelerator === 'vulkan') {
       this.llmProvider.setVramConstrainedContext?.(true, 'windows-vulkan')
     } else if (notesAccelerator === 'cpu') {
       this.llmProvider.setVramConstrainedContext?.(true, 'windows-cpu')
@@ -764,7 +782,7 @@ export class SegmentationService {
       }
 
       await this.persistSegments(meetingId, segments, { overwriteWhenV2Exists: true })
-      if (this.llmProvider.completePrompt) {
+      if (this.llmProvider.completePrompt && this.getAiEngine() !== 'codex') {
         if (process.platform === 'win32') {
           await this.ollamaManager.recycleBloatedRunners?.('before-scan', meetingId)
         } else {
@@ -1044,13 +1062,15 @@ export class SegmentationService {
         this.llmProvider.getWriterWeightedEvalTokPerSec?.() ?? lastEvalTokPerSec
       const forcedScanPolicy = parseDevNotesScanPolicy(process.env.AUTODOC_TEST_NOTES_SCAN_POLICY)
       const constrained =
-        forcedScanPolicy === 'cpu-constrained'
-          ? true
-          : forcedScanPolicy === 'default'
-            ? false
-            : measuredTokPerSec != null
-              ? measuredTokPerSec < CONSTRAINED_REWRITE_MAX_TOK_PER_SEC
-              : notesAccelerator === 'cpu'
+        this.getAiEngine() === 'codex'
+          ? false
+          : forcedScanPolicy === 'cpu-constrained'
+            ? true
+            : forcedScanPolicy === 'default'
+              ? false
+              : measuredTokPerSec != null
+                ? measuredTokPerSec < CONSTRAINED_REWRITE_MAX_TOK_PER_SEC
+                : notesAccelerator === 'cpu'
       const rewritePolicy = shouldSkipWindowsTightScanRewrites()
         ? WINDOWS_TIGHT_SCAN_POLICY
         : isDevNotesSkipScanRewritesEnabled()
@@ -1305,6 +1325,20 @@ export class SegmentationService {
       if (this.interactiveHolds > 0) throw new Error('SEGMENTATION_PREEMPTED')
     }
     checkInterrupted()
+    if (this.getAiEngine() === 'codex') {
+      const connected = await this.llmProvider.checkConnection()
+      checkInterrupted()
+      if (connected) return true
+      const status = await checkCodexCliStatus()
+      if (!status.installed) {
+        throw new Error(
+          'Codex CLI is not installed. Install @openai/codex and run "codex login", or switch to Ollama in Settings.'
+        )
+      }
+      throw new Error(
+        'Codex CLI is not logged in. Run "codex login" in your terminal or switch to Ollama in Settings.'
+      )
+    }
     // macOS/Linux keep shared startup readiness and the original error behavior.
     if (process.platform !== 'win32') {
       await this.ollamaManager.waitUntilReady()

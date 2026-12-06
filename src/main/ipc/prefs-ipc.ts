@@ -22,6 +22,7 @@ import {
   waitForWindowsNotesModel
 } from '../services/meeting-language-availability'
 import { getWindowsMeetingLanguageAvailability } from '../services/windows-multilingual-readiness'
+import type { AiEngine } from '../../shared/types'
 
 export function meetingLanguageNeedsMemoryMessage(
   language: unknown,
@@ -97,12 +98,21 @@ function broadcastUiLanguage(language: UiLanguageCode): void {
   }
 }
 
+function broadcastAiEngine(engine: AiEngine): void {
+  const windows = BrowserWindow.getAllWindows()
+  for (const win of windows) {
+    win.webContents.send('prefs:ai-engine-changed', engine)
+  }
+}
+
 export function registerPrefsIpc(
   prefsStore: PrefsStore,
   onAnalyticsConsentChanged?: (enabled: boolean) => void,
   onDiagnosticLogUploadConsentChanged?: (enabled: boolean) => void,
   onExperimentalSpeakerDiarizationChanged?: (enabled: boolean) => void,
-  getMeetingLanguageAvailability: () => MeetingLanguageAvailability = currentMeetingLanguageAvailability
+  getMeetingLanguageAvailability: () => MeetingLanguageAvailability = currentMeetingLanguageAvailability,
+  onAiEngineChanged?: (engine: AiEngine) => void,
+  onCodexModelChanged?: (model: string) => void
 ): void {
   applyNativeAppearance(prefsStore.getAppearance())
   setMainUiLanguage(prefsStore.getUiLanguage())
@@ -289,5 +299,27 @@ export function registerPrefsIpc(
 
   ipcMain.handle('prefs:set-notes-engine-ready-dismissed', (_event, dismissed: boolean): void => {
     prefsStore.setNotesEngineReadyDismissed(dismissed)
+  })
+
+  ipcMain.handle('prefs:get-ai-engine', (): AiEngine => {
+    return prefsStore.getAiEngine()
+  })
+
+  ipcMain.handle('prefs:set-ai-engine', (_event, engine: unknown): void => {
+    if (engine !== 'codex' && engine !== 'ollama') {
+      throw new Error('Unsupported AI engine.')
+    }
+    const next = prefsStore.setAiEngine(engine)
+    onAiEngineChanged?.(next)
+    broadcastAiEngine(next)
+  })
+
+  ipcMain.handle('prefs:get-codex-model', (): string => {
+    return prefsStore.getCodexModel()
+  })
+
+  ipcMain.handle('prefs:set-codex-model', (_event, model: unknown): void => {
+    const next = prefsStore.setCodexModel(model)
+    onCodexModelChanged?.(next)
   })
 }

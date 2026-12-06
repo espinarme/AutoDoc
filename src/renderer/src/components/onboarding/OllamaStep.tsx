@@ -1,6 +1,6 @@
 import { useT } from '../../services/i18n'
 import { useCallback, useRef, useState, useEffect } from 'react'
-import type { OllamaSetupStatus } from '../../../../shared/types'
+import type { AiEngine, CodexCliStatus, OllamaSetupStatus } from '../../../../shared/types'
 import { getOllamaSetupLabel } from '../../services/setup-status-labels'
 import { toDurationBucket, trackEvent, trackFirstEventOnce } from '../../services/analytics'
 
@@ -11,6 +11,8 @@ export function OllamaStep({ onNext }: { onNext: () => void }) {
   const [percent, setPercent] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [showSkip, setShowSkip] = useState(false)
+  const [aiEngine, setAiEngine] = useState<AiEngine>('ollama')
+  const [codexStatus, setCodexStatus] = useState<CodexCliStatus | null>(null)
   const setupStartedAt = useRef<number | null>(null)
   const lastFailureKey = useRef<string | null>(null)
 
@@ -49,23 +51,42 @@ export function OllamaStep({ onNext }: { onNext: () => void }) {
   )
 
   useEffect(() => {
+    let active = true
     setupStartedAt.current ??= performance.now()
     trackEvent('setup_component_started', { component: 'ollama', phase: 'starting' })
-    window.electronAPI.invoke('ollama:get-setup-status').then(async (status) => {
+    const init = async (): Promise<void> => {
+      const configuredEngine = await window.electronAPI
+        .invoke('prefs:get-ai-engine')
+        .catch(() => undefined)
+      if (!active) return
+      if (configuredEngine === 'codex') {
+        setAiEngine('codex')
+        const status = await window.electronAPI.invoke('codex:check-status').catch(() => null)
+        if (!active) return
+        setCodexStatus(status)
+        if (status?.installed && status?.authenticated) {
+          markReady()
+        }
+        return
+      }
+      const status = await window.electronAPI.invoke('ollama:get-setup-status')
+      if (!active) return
       recordStatus(status)
       if (status.phase === 'starting' && status.percent === 0) {
         await window.electronAPI.invoke('ollama:retry-setup')
       }
-    })
+    }
+    void init()
 
     const unsub = window.electronAPI.on('ollama:setup-progress', (status) => {
       recordStatus(status)
     })
 
     return () => {
+      active = false
       unsub()
     }
-  }, [recordStatus])
+  }, [markReady, recordStatus])
 
   useEffect(() => {
     const timer = setTimeout(() => setShowSkip(true), 1500)
@@ -95,7 +116,9 @@ export function OllamaStep({ onNext }: { onNext: () => void }) {
           {t('ui.aIModelReady')}
         </h2>
         <p className="text-[14px] text-ink-muted leading-relaxed mb-7">
-          {t('ui.ollamaAndTheNotesModelAreInstalledAndReadyToGo')}
+          {aiEngine === 'codex'
+            ? `Codex CLI is ready (${codexStatus?.version ?? 'authenticated'}).`
+            : t('ui.ollamaAndTheNotesModelAreInstalledAndReadyToGo')}
         </p>
         <button
           onClick={onNext}
@@ -103,6 +126,44 @@ export function OllamaStep({ onNext }: { onNext: () => void }) {
         >
           {t('ui.continue')}
         </button>
+      </div>
+    )
+  }
+
+  if (aiEngine === 'codex') {
+    return (
+      <div className="text-center">
+        <div className="w-16 h-16 rounded-2xl bg-dusk-light flex items-center justify-center text-[28px] mx-auto mb-5">
+          {t('ui.aI')}
+        </div>
+        <h2 className="text-[20px] font-bold text-ink tracking-[-0.02em] mb-2">
+          Codex CLI AI Engine
+        </h2>
+        <p className="text-[14px] text-ink-muted leading-relaxed mb-6">
+          {!codexStatus?.installed
+            ? 'Install @openai/codex and run "codex login" in your terminal to generate summaries and use Ask AI with your ChatGPT/OpenAI account.'
+            : 'Run "codex login" in your terminal to authenticate Codex CLI, or continue and switch engines later in Settings.'}
+        </p>
+        <div className="flex flex-wrap justify-center gap-3">
+          <button
+            onClick={async () => {
+              const status = await window.electronAPI.invoke('codex:check-status').catch(() => null)
+              setCodexStatus(status)
+              if (status?.installed && status?.authenticated) {
+                markReady()
+              }
+            }}
+            className="i18n-btn px-5 py-2.5 bg-sage text-on-brand rounded-[10px] text-[14px] font-semibold hover:opacity-90 transition-opacity"
+          >
+            Check Codex CLI
+          </button>
+          <button
+            onClick={onNext}
+            className="i18n-btn px-5 py-2.5 bg-bg-accent text-ink rounded-[10px] text-[14px] font-medium hover:opacity-90 transition-opacity"
+          >
+            {t('ui.continue')}
+          </button>
+        </div>
       </div>
     )
   }

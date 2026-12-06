@@ -28,9 +28,6 @@ import {
   type AutoRecordWindowWait
 } from './services/auto-record-wait'
 import { RecordingBanner } from './components/RecordingBanner'
-import { AudioOnlyReminderBanner } from './components/AudioOnlyReminderBanner'
-import { useAudioOnlyReminder } from './hooks/useAudioOnlyReminder'
-import { VideoCaptureWarning } from './components/VideoCaptureWarning'
 import { MeetingDetectedBanner } from './components/MeetingDetectedBanner'
 import { PermissionToast } from './components/PermissionToast'
 import { LowSpecMacProcessingBanner } from './components/LowSpecMacProcessingBanner'
@@ -341,21 +338,8 @@ export default function App() {
   const [notificationPromptVisible, setNotificationPromptVisible] = useState(false)
   const [calendarStateReady, setCalendarStateReady] = useState(false)
   const [feedbackClock, setFeedbackClock] = useState(() => Date.now())
-  const {
-    isRecording,
-    meetingId: recordingMeetingId,
-    sourceName,
-    videoDisabled,
-    elapsedSeconds,
-    handleStop,
-    fetchSources,
-    handleStart
-  } = useRecording()
-  const audioOnlyReminder = useAudioOnlyReminder({
-    isRecording,
-    meetingId: recordingMeetingId,
-    videoDisabled
-  })
+  const { isRecording, sourceName, elapsedSeconds, handleStop, fetchSources, handleStart } =
+    useRecording()
 
   const { events, setAccounts, setEvents } = useCalendarStore()
   const recordingPickerOpen = useRecordingPickerStore((state) => state.isOpen)
@@ -1073,22 +1057,11 @@ export default function App() {
         <main className="app-main flex-1 min-w-0 min-h-0 overflow-x-hidden overflow-y-auto flex flex-col mt-[52px]">
           <RecordingBanner
             isRecording={isRecording}
-            videoDisabled={videoDisabled}
+            videoDisabled={false}
             elapsedSeconds={elapsedSeconds}
             sourceName={sourceName}
             onStop={handleStop}
           />
-          <AudioOnlyReminderBanner
-            visible={audioOnlyReminder.visible}
-            minutes={audioOnlyReminder.minutes}
-            onStop={handleStop}
-            onKeep={audioOnlyReminder.dismiss}
-          />
-          {isRecording && videoDisabled && (
-            <div className="px-5 pt-3">
-              <VideoCaptureWarning variant="live" />
-            </div>
-          )}
           <MeetingDetectedBanner />
           <PermissionToast />
           <LowSpecMacProcessingBanner onVisibilityChange={setLowSpecBannerVisible} />

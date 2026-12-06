@@ -3036,5 +3036,29 @@ describe('SegmentationService', () => {
 
       expect(provider.releaseResources).toHaveBeenCalledWith('m1')
     })
+
+    it('uses provider.checkConnection without requiring Ollama when aiEngine is codex', async () => {
+      setPlatform('darwin')
+      provider = createMockProvider()
+      const ollamaManager = createMockOllamaManager()
+      service = new SegmentationService(
+        provider,
+        ollamaManager,
+        '/mock/home/AutoDoc/recordings',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        () => 'codex'
+      )
+      setupSummarizeTranscript()
+
+      await (service as any).processJob('m1')
+
+      expect(provider.checkConnection).toHaveBeenCalledOnce()
+      expect(ollamaManager.waitUntilReady).not.toHaveBeenCalled()
+      expect(provider.summarize).toHaveBeenCalledOnce()
+    })
   })
 })

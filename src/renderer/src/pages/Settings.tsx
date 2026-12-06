@@ -12,7 +12,13 @@ import { useCalendarStore } from '../stores/calendar'
 import { useRecordingStore } from '../stores/recording'
 import { useCalendarConnect } from '../hooks/useCalendarConnect'
 import type { UpdateStatus } from '../../../preload/ipc.d'
-import type { AppRuntimeInfo, AppStorageInfo, CalendarAccount } from '../../../shared/types'
+import type {
+  AiEngine,
+  AppRuntimeInfo,
+  AppStorageInfo,
+  CalendarAccount,
+  CodexCliStatus
+} from '../../../shared/types'
 import {
   DEFAULT_MEETING_LANGUAGE,
   isMeetingLanguageAvailable,
@@ -142,7 +148,23 @@ export function Settings() {
   const [isRemovingDownloads, setIsRemovingDownloads] = useState(false)
   const [isResettingLocalData, setIsResettingLocalData] = useState(false)
   const [isInstallingUpdate, setIsInstallingUpdate] = useState(false)
+  const [aiEngine, setAiEngineState] = useState<AiEngine>('codex')
+  const [codexModel, setCodexModelState] = useState('')
+  const [codexStatus, setCodexStatus] = useState<CodexCliStatus | null>(null)
+  const [checkingCodexStatus, setCheckingCodexStatus] = useState(false)
   const previousUpdateState = useRef<UpdateStatus['state']>('idle')
+
+  const refreshCodexStatus = useCallback(async () => {
+    setCheckingCodexStatus(true)
+    try {
+      const status = await window.electronAPI.invoke('codex:check-status')
+      if (status) setCodexStatus(status)
+    } catch {
+      // Ignore probe failures in test/restricted environments.
+    } finally {
+      setCheckingCodexStatus(false)
+    }
+  }, [])
 
   const refreshStorageInfo = useCallback(() => {
     return window.electronAPI.invoke('app:get-storage-info').then(setStorageInfo)
@@ -175,7 +197,21 @@ export function Settings() {
       },
       () => undefined
     )
+    void window.electronAPI.invoke('prefs:get-ai-engine').then(
+      (engine) => {
+        if (engine === 'codex' || engine === 'ollama') setAiEngineState(engine)
+      },
+      () => undefined
+    )
+    void window.electronAPI.invoke('prefs:get-codex-model').then(
+      (model) => {
+        if (typeof model === 'string') setCodexModelState(model)
+      },
+      () => undefined
+    )
+    void refreshCodexStatus()
     const unsub = window.electronAPI.on('updater:status', setUpdateStatus)
+    const unsubAiEngine = window.electronAPI.on('prefs:ai-engine-changed', setAiEngineState)
     const unsubConsent = window.electronAPI.on(
       'prefs:analytics-consent-changed',
       setAnalyticsConsentState
@@ -190,11 +226,12 @@ export function Settings() {
     )
     return () => {
       unsub()
+      unsubAiEngine()
       unsubConsent()
       unsubDiagnosticLogConsent()
       unsubVideoWatermarkVisible()
     }
-  }, [refreshStorageInfo])
+  }, [refreshCodexStatus, refreshStorageInfo])
 
   const isWindows = runtimeInfo?.platform === 'win32'
   const {
@@ -731,11 +768,101 @@ export function Settings() {
             </p>
           </div>
           <div>
-            <h3 className="text-[13px] font-semibold text-ink mb-2">{t('settings.ollamaModel')}</h3>
-            <p className="text-[12px] text-ink-muted [overflow-wrap:anywhere]">
-              {runtimeInfo?.ollamaModel ?? t('settings.loading')}
-            </p>
+            <h3 className="text-[13px] font-semibold text-ink mb-2">AI Engine</h3>
+            <div className="rounded-xl border border-border-subtle bg-bg-accent px-4 py-3 space-y-3">
+              <div className="flex flex-wrap gap-2" role="group" aria-label="AI Engine">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAiEngineState('codex')
+                    void window.electronAPI.invoke('prefs:set-ai-engine', 'codex')
+                    void refreshCodexStatus()
+                  }}
+                  aria-pressed={aiEngine === 'codex'}
+                  className={`px-3 py-1.5 rounded-lg text-[12px] font-medium border transition-colors ${
+                    aiEngine === 'codex'
+                      ? 'bg-sage text-on-brand border-sage'
+                      : 'bg-bg-card text-ink border-border-subtle hover:border-sage'
+                  }`}
+                >
+                  Codex CLI (ChatGPT / OpenAI)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAiEngineState('ollama')
+                    void window.electronAPI.invoke('prefs:set-ai-engine', 'ollama')
+                  }}
+                  aria-pressed={aiEngine === 'ollama'}
+                  className={`px-3 py-1.5 rounded-lg text-[12px] font-medium border transition-colors ${
+                    aiEngine === 'ollama'
+                      ? 'bg-sage text-on-brand border-sage'
+                      : 'bg-bg-card text-ink border-border-subtle hover:border-sage'
+                  }`}
+                >
+                  Local Ollama
+                </button>
+              </div>
+              {aiEngine === 'codex' ? (
+                <div className="space-y-2.5 text-[12px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-ink-muted">
+                      {codexStatus == null
+                        ? 'Checking Codex CLI...'
+                        : !codexStatus.installed
+                          ? 'Codex CLI not found. Install @openai/codex and run "codex login".'
+                          : !codexStatus.authenticated
+                            ? `Codex CLI (${codexStatus.version ?? 'installed'}) — run "codex login" in terminal.`
+                            : `Codex CLI ready (${codexStatus.version ?? 'authenticated'})`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void refreshCodexStatus()}
+                      disabled={checkingCodexStatus}
+                      className="text-[11px] font-medium text-sage-dark underline disabled:opacity-50"
+                    >
+                      {checkingCodexStatus ? 'Checking...' : 'Refresh'}
+                    </button>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="codex-model-input"
+                      className="block text-[11px] font-medium text-ink-muted mb-1"
+                    >
+                      Codex model override (optional, leave empty for Codex CLI default)
+                    </label>
+                    <input
+                      id="codex-model-input"
+                      type="text"
+                      value={codexModel}
+                      placeholder="e.g. gpt-5.4 or gpt-5.3-codex"
+                      onChange={(e) => setCodexModelState(e.target.value)}
+                      onBlur={(e) => {
+                        const trimmed = e.target.value.trim()
+                        setCodexModelState(trimmed)
+                        void window.electronAPI.invoke('prefs:set-codex-model', trimmed)
+                      }}
+                      className="w-full rounded-lg border border-border-subtle bg-bg-card px-3 py-1.5 text-[12px] text-ink placeholder:text-ink-faint focus:outline-none focus:border-sage"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <p className="text-[12px] text-ink-muted [overflow-wrap:anywhere]">
+                  {t('settings.ollamaModel')}: {runtimeInfo?.ollamaModel ?? t('settings.loading')}
+                </p>
+              )}
+            </div>
           </div>
+          {aiEngine === 'codex' && (
+            <div>
+              <h3 className="text-[13px] font-semibold text-ink mb-2">
+                {t('settings.ollamaModel')}
+              </h3>
+              <p className="text-[12px] text-ink-muted [overflow-wrap:anywhere]">
+                {runtimeInfo?.ollamaModel ?? t('settings.loading')}
+              </p>
+            </div>
+          )}
           <div>
             <h3 className="text-[13px] font-semibold text-ink mb-2">{t('settings.storagePath')}</h3>
             <p className="text-[12px] text-ink-muted font-mono [overflow-wrap:anywhere]">

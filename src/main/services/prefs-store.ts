@@ -1,5 +1,6 @@
 import Store from 'electron-store'
 import { app } from 'electron'
+import type { AiEngine } from '../../shared/types'
 import {
   DEFAULT_APPEARANCE,
   normalizeAppearance,
@@ -40,6 +41,12 @@ interface PrefsSchema {
   lowSpecMacProcessingBannerDismissed: boolean
   notesEngineUpgradeEligible: boolean
   notesEngineReadyDismissed: boolean
+  aiEngine: AiEngine
+  codexModel: string
+}
+
+function normalizeAiEngine(value: unknown): AiEngine {
+  return value === 'ollama' ? 'ollama' : 'codex'
 }
 
 function createPrefsStore(): Store<PrefsSchema> {
@@ -61,7 +68,9 @@ function createPrefsStore(): Store<PrefsSchema> {
       experimentalSpeakerDiarization: false,
       lowSpecMacProcessingBannerDismissed: false,
       notesEngineUpgradeEligible: false,
-      notesEngineReadyDismissed: false
+      notesEngineReadyDismissed: false,
+      aiEngine: 'codex',
+      codexModel: ''
     }
   })
   // Retire saved Auto values once, before any window reads the preference.
@@ -296,6 +305,27 @@ export class PrefsStore {
     if (dismissed) {
       this.store.set('notesEngineUpgradeEligible', false)
     }
+  }
+
+  getAiEngine(): AiEngine {
+    return normalizeAiEngine(this.store.get('aiEngine'))
+  }
+
+  setAiEngine(engine: unknown): AiEngine {
+    const normalized = normalizeAiEngine(engine)
+    this.store.set('aiEngine', normalized)
+    return normalized
+  }
+
+  getCodexModel(): string {
+    const raw = this.store.get('codexModel')
+    return typeof raw === 'string' ? raw.trim() : ''
+  }
+
+  setCodexModel(model: unknown): string {
+    const normalized = typeof model === 'string' ? model.trim() : ''
+    this.store.set('codexModel', normalized)
+    return normalized
   }
 
   private applyLaunchAtLogin(): void {

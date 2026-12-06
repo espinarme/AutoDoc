@@ -577,6 +577,16 @@ export interface DetectionAutoStopCancelledPayload extends DetectionAutoStopPayl
   recoveredSignals: string[]
 }
 
+export type AiEngine = 'codex' | 'ollama'
+
+export interface CodexCliStatus {
+  installed: boolean
+  authenticated: boolean
+  binaryPath: string | null
+  version: string | null
+  authDetail: string | null
+}
+
 export interface AppRuntimeInfo {
   appVersion: string
   platform: NodeJS.Platform
@@ -588,6 +598,8 @@ export interface AppRuntimeInfo {
   whisperModel: string
   transcriptionBackend?: string
   ollamaModel: string
+  aiEngine?: AiEngine
+  codexModel?: string | null
   ramBucket?: '8gb' | '16gb' | '32gb+'
   cpuClass?: 'low' | 'recommended'
   hasGpu?: boolean

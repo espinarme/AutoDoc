@@ -10,7 +10,6 @@ import {
 import { captureRecordingRecoveryFailure } from './renderer-sentry'
 
 interface CaptureStreams {
-  videoStream: MediaStream
   audioStream: MediaStream
   micStream: MediaStream | null
 }
@@ -52,24 +51,18 @@ interface CaptureHandles {
   timelineOriginMs: number
   stopping: boolean
   recoverySequence: number
-  consecutiveVideoRecoveries: number
-  videoDisabled: boolean
-  videoStabilityTimer: ReturnType<typeof setTimeout> | null
   expectedAudio: {
     hasMic: boolean
     hasSystemAudio: boolean
   }
   deviceSnapshot: DeviceSnapshot | null
-  videoRecorder: MediaRecorder
   micRecorder: MediaRecorder | null
   systemRecorder: MediaRecorder | null
-  videoStream: MediaStream
   audioStream: MediaStream
   micStream: MediaStream | null
   micWatchdog: AudioWatchdog | null
   systemWatchdog: AudioWatchdog | null
   pendingChunkWrites: Set<Promise<void>>
-  videoSegmentEndsRecorded: Set<number>
   cleanupMonitoring: (() => void) | null
   recoveryTimer: ReturnType<typeof setTimeout> | null
   monitorLoopPromise: Promise<void> | null
@@ -84,22 +77,14 @@ let activeCapture: CaptureHandles | null = null
 let unrecoverableCaptureHandler: (() => Promise<void>) | null = null
 let lastChunkSaveFailureMeetingId: string | null = null
 let chunkSaveFailed = false
-let videoDisabledHandler: ((meetingId: string) => Promise<void> | void) | null = null
 const RECORDER_STOP_TIMEOUT_MS = 5_000
 const RECOVERY_DEBOUNCE_MS = 750
 const RECOVERY_RETRY_DELAY_MS = 1_500
 const MAX_RECOVERY_ATTEMPTS = 4
-const MAX_CONSECUTIVE_VIDEO_RECOVERIES = 3
-const VIDEO_RECOVERY_STABILITY_MS = 60_000
 const AUDIO_WATCHDOG_INTERVAL_MS = 5_000
 const AUDIO_WATCHDOG_SILENCE_MS = 20_000
 const AUDIO_WATCHDOG_STARTUP_GRACE_MS = 12_000
 const AUDIO_SIGNAL_THRESHOLD = 4
-const VIDEO_RECORDER_MIME_CANDIDATES = [
-  'video/webm;codecs=vp9',
-  'video/webm;codecs=vp8',
-  'video/webm'
-]
 const AUDIO_RECORDER_MIME_CANDIDATES = ['audio/webm;codecs=opus', 'audio/webm']
 
 async function getDefaultDeviceSnapshot(): Promise<DeviceSnapshot | null> {
@@ -323,99 +308,12 @@ async function resolveRecoverySourceId(capture: CaptureHandles): Promise<string 
   }
 }
 
-function clearVideoRecoveryStabilityTimer(capture: CaptureHandles): void {
-  if (!capture.videoStabilityTimer) {
-    return
-  }
-
-  clearTimeout(capture.videoStabilityTimer)
-  capture.videoStabilityTimer = null
-}
-
-function scheduleVideoRecoveryStabilityReset(capture: CaptureHandles): void {
-  clearVideoRecoveryStabilityTimer(capture)
-  capture.videoStabilityTimer = setTimeout(() => {
-    capture.videoStabilityTimer = null
-    if (activeCapture !== capture || capture.stopping || capture.finalized) {
-      return
-    }
-
-    capture.consecutiveVideoRecoveries = 0
-  }, VIDEO_RECOVERY_STABILITY_MS)
-}
-
-async function disableVideoCapture(
-  capture: CaptureHandles,
-  reason: string,
-  options: {
-    error?: unknown
-    attemptCount?: number
-    degradationPath: 'retries-exhausted' | 'consecutive-recoveries'
-  }
-): Promise<void> {
-  if (capture.videoDisabled || activeCapture !== capture || capture.stopping || capture.finalized) {
-    return
-  }
-
-  clearVideoRecoveryStabilityTimer(capture)
-  capture.videoDisabled = true
-  recordCaptureRecoveryDiagnostic('capture_video_disabled_after_repeated_recovery', {
-    meetingId: capture.meetingId,
-    sourceType: getSourceType(capture.sourceId),
-    segmentIndex: capture.segmentIndex,
-    reason,
-    consecutiveVideoRecoveries: capture.consecutiveVideoRecoveries,
-    expectedAudio: capture.expectedAudio,
-    actualAudio: getCaptureAudioAvailability(capture)
-  })
-
-  try {
-    await videoDisabledHandler?.(capture.meetingId)
-  } catch (err) {
-    console.warn('Failed to report audio-only recording fallback:', err)
-  }
-
-  captureRecordingRecoveryFailure(
-    new Error('Recording continued in audio-only mode after repeated video capture failures', {
-      cause: options.error
-    }),
-    {
-      meetingId: capture.meetingId,
-      sourceType: getSourceType(capture.sourceId),
-      segmentIndex: capture.segmentIndex,
-      reason,
-      attemptCount: options.attemptCount ?? capture.consecutiveVideoRecoveries,
-      expectedAudio: capture.expectedAudio,
-      actualAudio: getCaptureAudioAvailability(capture),
-      failureKind: 'degraded',
-      degradationPath: options.degradationPath
-    }
-  )
-
-  await waitForRecorderStop(capture.videoRecorder, 'video')
-  recordVideoSegmentEnd(
-    capture.pendingChunkWrites,
-    capture.videoSegmentEndsRecorded,
-    capture.meetingId,
-    capture.segmentIndex,
-    capture.timelineOriginMs
-  )
-  capture.videoStream.getTracks().forEach((track) => track.stop())
-
-  capture.cleanupMonitoring?.()
-  installCaptureMonitoring(capture)
-  if (!capture.recoveryPromise) {
-    queueMissingAudioRecovery(capture)
-  }
-}
-
 async function abandonCapture(capture: CaptureHandles, reason: string): Promise<void> {
   capture.stopping = true
   if (activeCapture === capture) {
     activeCapture = null
   }
 
-  clearVideoRecoveryStabilityTimer(capture)
   recordCaptureRecoveryDiagnostic('capture_unrecoverable', {
     meetingId: capture.meetingId,
     sourceType: getSourceType(capture.sourceId),
@@ -438,37 +336,8 @@ async function abandonCapture(capture: CaptureHandles, reason: string): Promise<
 
 async function handleCaptureRecoveryTerminalFailure(
   capture: CaptureHandles,
-  reason: string,
-  options: { error?: unknown; attemptCount?: number } = {}
+  reason: string
 ): Promise<void> {
-  const actualAudio = getCaptureAudioAvailability(capture)
-  const hasHealthyAudio = actualAudio.hasMic || actualAudio.hasSystemAudio
-
-  if (hasHealthyAudio && !capture.videoDisabled && reason.startsWith('video:')) {
-    await disableVideoCapture(capture, reason, {
-      error: options.error,
-      attemptCount: options.attemptCount,
-      degradationPath: 'retries-exhausted'
-    })
-    return
-  }
-
-  if (reason.startsWith('video:')) {
-    captureRecordingRecoveryFailure(
-      options.error ?? new Error('Failed to recover video capture'),
-      {
-        meetingId: capture.meetingId,
-        sourceType: getSourceType(capture.sourceId),
-        segmentIndex: capture.segmentIndex,
-        reason,
-        attemptCount: options.attemptCount ?? capture.consecutiveVideoRecoveries,
-        expectedAudio: capture.expectedAudio,
-        actualAudio,
-        failureKind: 'failed'
-      }
-    )
-  }
-
   await abandonCapture(capture, reason)
 }
 
@@ -488,7 +357,6 @@ function recordCaptureRecoveryDiagnostic(
     | 'capture_recovery_recovered'
     | 'capture_recovery_recovered_degraded'
     | 'capture_recovery_skipped'
-    | 'capture_video_disabled_after_repeated_recovery'
     | 'capture_unrecoverable',
   details: Record<string, unknown>
 ): void {
@@ -665,7 +533,7 @@ function trackChunkWrite(
 function trackSegmentTiming(
   pendingChunkWrites: Set<Promise<void>>,
   meetingId: string,
-  type: 'video' | 'mic' | 'system',
+  type: 'mic' | 'system',
   segmentIndex: number,
   offsetMs: number
 ): void {
@@ -679,72 +547,6 @@ function trackSegmentTiming(
     })
 
   pendingChunkWrites.add(savePromise)
-}
-
-function trackSegmentEnd(
-  pendingChunkWrites: Set<Promise<void>>,
-  meetingId: string,
-  type: 'video' | 'mic' | 'system',
-  segmentIndex: number,
-  endOffsetMs: number
-): void {
-  const savePromise: Promise<void> = window.electronAPI
-    .invoke('recording:save-segment-end', meetingId, type, segmentIndex, endOffsetMs)
-    .catch((err) => {
-      console.error(`Failed to persist ${type} segment end:`, err)
-    })
-    .finally(() => {
-      pendingChunkWrites.delete(savePromise)
-    })
-
-  pendingChunkWrites.add(savePromise)
-}
-
-/**
- * Writes a video segment's end at most once. Chromium can stop the video recorder on its own when
- * its only track ends, so the recorder's own `stop` event is the primary source; the explicit
- * calls in finalize/recovery/audio-only fallback are idempotent fallbacks.
- */
-function recordVideoSegmentEnd(
-  pendingChunkWrites: Set<Promise<void>>,
-  endedSegments: Set<number>,
-  meetingId: string,
-  segmentIndex: number,
-  timelineOriginMs: number
-): void {
-  if (endedSegments.has(segmentIndex)) return
-  endedSegments.add(segmentIndex)
-  trackSegmentEnd(
-    pendingChunkWrites,
-    meetingId,
-    'video',
-    segmentIndex,
-    Math.max(0, Date.now() - timelineOriginMs)
-  )
-}
-
-// Registered right after the recorder is created so it fires before any waitForRecorderStop
-// listener; the end-save promise is therefore in pendingChunkWrites before finalize drains it.
-function watchVideoSegmentEnd(
-  recorder: MediaRecorder,
-  pendingChunkWrites: Set<Promise<void>>,
-  endedSegments: Set<number>,
-  meetingId: string,
-  segmentIndex: number,
-  timelineOriginMs: number
-): void {
-  recorder.addEventListener(
-    'stop',
-    () =>
-      recordVideoSegmentEnd(
-        pendingChunkWrites,
-        endedSegments,
-        meetingId,
-        segmentIndex,
-        timelineOriginMs
-      ),
-    { once: true }
-  )
 }
 
 function waitForRecorderStop(recorder: MediaRecorder | null, label: string): Promise<void> {
@@ -802,56 +604,13 @@ async function waitForPendingChunkWrites(pendingChunkWrites: Set<Promise<void>>)
   }
 }
 
-async function createVideoStream(
-  sourceId: string,
-  context: 'initial' | 'recovery' = 'initial'
-): Promise<MediaStream> {
-  const videoStream = await navigator.mediaDevices.getUserMedia({
-    audio: false,
-    video: {
-      mandatory: {
-        chromeMediaSource: 'desktop',
-        chromeMediaSourceId: sourceId,
-        maxFrameRate: 30
-      }
-    } as MediaTrackConstraints
-  })
-
-  // Check screen recording permission — use the actual video track state
-  // rather than the thumbnail heuristic which can false-positive
-  const videoTrack = videoStream.getVideoTracks()[0]
-  if (!videoTrack || videoTrack.readyState !== 'live') {
-    if (context === 'initial') {
-      useToastStore.getState().showToast({
-        type: 'screen',
-        messageKey: 'recording.screenPermission',
-        message:
-          'Screen recording lets AutoDoc capture meeting visuals. Enable it in System Settings → Privacy → Screen Recording.',
-        action: {
-          label: 'Open Settings',
-          labelKey: 'upcoming.openSettings',
-          type: 'open-settings',
-          target: 'screen'
-        }
-      })
-    }
-    stopStream(videoStream)
-    throw new Error(
-      'Screen capture stream is not live. Screen recording permission may be missing.'
-    )
-  }
-
-  return videoStream
-}
-
 async function createCaptureStreams(
   sourceId: string,
   context: 'initial' | 'recovery' = 'initial'
 ): Promise<CaptureStreams> {
-  const videoStream = await createVideoStream(sourceId, context)
-
   const audioStream = await createSystemAudioStream(sourceId)
-  if (audioStream.getAudioTracks().length === 0) {
+  const hasSystemAudio = streamHasLiveAudio(audioStream)
+  if (!hasSystemAudio) {
     if (context === 'initial') {
       useToastStore.getState().showToast({
         type: 'screen',
@@ -866,8 +625,9 @@ async function createCaptureStreams(
     notifyOnFailure: context === 'initial',
     context
   })
+  const hasMicAudio = streamHasLiveAudio(micStream)
 
-  if (micStream && micStream.getAudioTracks().length === 0) {
+  if (micStream && !hasMicAudio) {
     const error = { name: 'NoAudioTrackError', message: 'Microphone stream has no audio tracks.' }
     recordMicrophoneCaptureFailure(error, context)
     if (context === 'initial') {
@@ -875,8 +635,13 @@ async function createCaptureStreams(
     }
   }
 
+  if (!hasSystemAudio && !hasMicAudio) {
+    stopStream(audioStream)
+    micStream && stopStream(micStream)
+    throw new Error('No audio capture streams are live.')
+  }
+
   return {
-    videoStream,
     audioStream,
     micStream
   }
@@ -955,37 +720,18 @@ async function createMicStream({
   return null
 }
 
-function queueMissingAudioRecovery(capture: CaptureHandles): void {
-  if (activeCapture !== capture || capture.stopping || capture.finalized) {
-    return
-  }
-
-  const missingSources = getMissingRecoverySources(
-    capture.expectedAudio,
-    getCaptureAudioAvailability(capture)
-  )
-  if (missingSources.includes('mic')) {
-    queueCaptureRecovery(capture, 'mic:ended')
-    return
-  }
-  if (missingSources.includes('system')) {
-    queueCaptureRecovery(capture, 'system:ended')
-  }
-}
-
 function queueCaptureRecovery(capture: CaptureHandles, reason: string): void {
-  if (activeCapture !== capture || capture.stopping || capture.finalized || capture.finalizePromise) {
+  if (
+    activeCapture !== capture ||
+    capture.stopping ||
+    capture.finalized ||
+    capture.finalizePromise
+  ) {
     return
   }
 
   if (capture.recoveryPromise) {
-    if (!reason.startsWith('video:')) {
-      capture.deferredRecoveryReason = reason
-    }
-    return
-  }
-
-  if (capture.videoDisabled && reason.startsWith('video:')) {
+    capture.deferredRecoveryReason = reason
     return
   }
 
@@ -1031,11 +777,6 @@ function installCaptureMonitoring(capture: CaptureHandles): void {
     }
   }
 
-  capture.videoStream.getTracks().forEach((track) => {
-    if (!capture.videoDisabled) {
-      watchTrack(track, 'video', ['ended'])
-    }
-  })
   capture.audioStream.getTracks().forEach((track) => watchTrack(track, 'system', ['ended', 'mute']))
   capture.micStream?.getTracks().forEach((track) => watchTrack(track, 'mic', ['ended', 'mute']))
 
@@ -1215,42 +956,16 @@ function buildCaptureHandles(
   deviceSnapshot: DeviceSnapshot | null,
   streams: CaptureStreams,
   options: {
-    consecutiveVideoRecoveries?: number
-    videoDisabled?: boolean
     timelineOriginMs?: number
   } = {}
 ): CaptureHandles {
-  const { videoStream, audioStream, micStream } = streams
+  const { audioStream, micStream } = streams
   const hasSystemAudio = audioStream.getAudioTracks().length > 0
   const hasMic = micStream !== null && micStream.getAudioTracks().length > 0
   const pendingChunkWrites = new Set<Promise<void>>()
   const createdAt = Date.now()
   const timelineOriginMs = options.timelineOriginMs ?? createdAt
   const audioOffsetMs = Math.max(0, createdAt - timelineOriginMs)
-
-  const videoRecorder = createStartedRecorder(
-    new MediaStream(videoStream.getVideoTracks()),
-    'video',
-    VIDEO_RECORDER_MIME_CANDIDATES,
-    {
-      videoBitsPerSecond: 1_500_000
-    },
-    async (e) => {
-      if (e.data.size > 0) {
-        trackChunkWrite(pendingChunkWrites, meetingId, 'video', segmentIndex, e.data)
-      }
-    }
-  )
-  const videoSegmentEndsRecorded = new Set<number>()
-  watchVideoSegmentEnd(
-    videoRecorder,
-    pendingChunkWrites,
-    videoSegmentEndsRecorded,
-    meetingId,
-    segmentIndex,
-    timelineOriginMs
-  )
-  trackSegmentTiming(pendingChunkWrites, meetingId, 'video', segmentIndex, audioOffsetMs)
 
   let micRecorder: MediaRecorder | null = null
   if (hasMic) {
@@ -1296,21 +1011,15 @@ function buildCaptureHandles(
     timelineOriginMs,
     stopping: false,
     recoverySequence,
-    consecutiveVideoRecoveries: options.consecutiveVideoRecoveries ?? 0,
-    videoDisabled: options.videoDisabled ?? false,
-    videoStabilityTimer: null,
     expectedAudio: expectedAudio ?? { hasMic, hasSystemAudio },
     deviceSnapshot,
-    videoRecorder,
     micRecorder,
     systemRecorder,
-    videoStream,
     audioStream,
     micStream,
     micWatchdog: null,
     systemWatchdog: null,
     pendingChunkWrites,
-    videoSegmentEndsRecorded,
     cleanupMonitoring: null,
     recoveryTimer: null,
     monitorLoopPromise: null,
@@ -1330,8 +1039,6 @@ async function createCaptureSegment(
   expectedAudio: { hasMic: boolean; hasSystemAudio: boolean } | null = null,
   options: {
     sourceName?: string | null
-    consecutiveVideoRecoveries?: number
-    videoDisabled?: boolean
     timelineOriginMs?: number
   } = {}
 ): Promise<CaptureHandles> {
@@ -1350,8 +1057,6 @@ async function createCaptureSegment(
       deviceSnapshot,
       streams,
       {
-        consecutiveVideoRecoveries: options.consecutiveVideoRecoveries,
-        videoDisabled: options.videoDisabled,
         timelineOriginMs: options.timelineOriginMs
       }
     )
@@ -1360,7 +1065,6 @@ async function createCaptureSegment(
 
     return capture
   } catch (err) {
-    stopStream(streams.videoStream)
     stopStream(streams.audioStream)
     streams.micStream && stopStream(streams.micStream)
     throw err
@@ -1378,20 +1082,11 @@ function finalizeCapture(capture: CaptureHandles): Promise<void> {
 
     try {
       await Promise.all([
-        waitForRecorderStop(capture.videoRecorder, 'video'),
         waitForRecorderStop(capture.micRecorder, 'mic'),
         waitForRecorderStop(capture.systemRecorder, 'system')
       ])
-      recordVideoSegmentEnd(
-        capture.pendingChunkWrites,
-        capture.videoSegmentEndsRecorded,
-        capture.meetingId,
-        capture.segmentIndex,
-        capture.timelineOriginMs
-      )
       await waitForPendingChunkWrites(capture.pendingChunkWrites)
     } finally {
-      capture.videoStream.getTracks().forEach((t) => t.stop())
       capture.audioStream.getTracks().forEach((t) => t.stop())
       capture.micStream?.getTracks().forEach((t) => t.stop())
       capture.finalized = true
@@ -1755,184 +1450,6 @@ async function recoverAudioCapture(
   return capture.recoveryPromise
 }
 
-async function recoverVideoCapture(capture: CaptureHandles, reason: string): Promise<void> {
-  if (activeCapture !== capture || capture.stopping || capture.finalized || capture.videoDisabled) {
-    return
-  }
-
-  if (capture.recoveryPromise) {
-    return capture.recoveryPromise
-  }
-
-  if (capture.consecutiveVideoRecoveries >= MAX_CONSECUTIVE_VIDEO_RECOVERIES) {
-    await disableVideoCapture(capture, reason, {
-      attemptCount: capture.consecutiveVideoRecoveries,
-      degradationPath: 'consecutive-recoveries'
-    })
-    return
-  }
-
-  capture.recoveryPromise = (async () => {
-    console.warn(`Video source changed during recording, attempting video recovery (${reason})`)
-    const expectedAudio = capture.expectedAudio
-    recordCaptureRecoveryDiagnostic('capture_recovery_started', {
-      meetingId: capture.meetingId,
-      sourceType: getSourceType(capture.sourceId),
-      segmentIndex: capture.segmentIndex,
-      reason,
-      expectedAudio
-    })
-
-    await waitForRecorderStop(capture.videoRecorder, 'video')
-    recordVideoSegmentEnd(
-      capture.pendingChunkWrites,
-      capture.videoSegmentEndsRecorded,
-      capture.meetingId,
-      capture.segmentIndex,
-      capture.timelineOriginMs
-    )
-    capture.videoStream.getTracks().forEach((track) => track.stop())
-
-    for (let attempt = 1; attempt <= MAX_RECOVERY_ATTEMPTS; attempt += 1) {
-      if (activeCapture !== capture || capture.stopping || capture.finalized) {
-        return
-      }
-
-      let replacementStream: MediaStream | null = null
-      try {
-        const resolvedSourceId = await resolveRecoverySourceId(capture)
-        if (!resolvedSourceId) {
-          throw new Error('Capture source no longer available')
-        }
-
-        replacementStream = await createVideoStream(resolvedSourceId, 'recovery')
-        if (activeCapture !== capture || capture.stopping || capture.finalized) {
-          replacementStream.getTracks().forEach((track) => track.stop())
-          return
-        }
-
-        const segmentIndex = capture.nextSegmentIndex
-        const videoRecorder = createStartedRecorder(
-          new MediaStream(replacementStream.getVideoTracks()),
-          'video',
-          VIDEO_RECORDER_MIME_CANDIDATES,
-          {
-            videoBitsPerSecond: 1_500_000
-          },
-          async (e) => {
-            if (e.data.size > 0) {
-              trackChunkWrite(
-                capture.pendingChunkWrites,
-                capture.meetingId,
-                'video',
-                segmentIndex,
-                e.data
-              )
-            }
-          }
-        )
-
-        watchVideoSegmentEnd(
-          videoRecorder,
-          capture.pendingChunkWrites,
-          capture.videoSegmentEndsRecorded,
-          capture.meetingId,
-          segmentIndex,
-          capture.timelineOriginMs
-        )
-
-        capture.cleanupMonitoring?.()
-        capture.sourceId = resolvedSourceId
-        capture.videoStream = replacementStream
-        capture.videoRecorder = videoRecorder
-        capture.segmentIndex = segmentIndex
-        capture.nextSegmentIndex = segmentIndex + 1
-        capture.consecutiveVideoRecoveries += 1
-        trackSegmentTiming(
-          capture.pendingChunkWrites,
-          capture.meetingId,
-          'video',
-          segmentIndex,
-          Math.max(0, Date.now() - capture.timelineOriginMs)
-        )
-        scheduleVideoRecoveryStabilityReset(capture)
-        installCaptureMonitoring(capture)
-
-        recordCaptureRecoveryDiagnostic('capture_recovery_recovered', {
-          meetingId: capture.meetingId,
-          sourceType: getSourceType(capture.sourceId),
-          segmentIndex,
-          reason,
-          attempt,
-          expectedAudio,
-          actualAudio: getCaptureAudioAvailability(capture)
-        })
-        console.log('Video capture recovered without interrupting audio', {
-          meetingId: capture.meetingId,
-          nextSegmentIndex: segmentIndex,
-          reason,
-          attempt
-        })
-        return
-      } catch (err) {
-        replacementStream?.getTracks().forEach((track) => track.stop())
-
-        const canRetry =
-          attempt < MAX_RECOVERY_ATTEMPTS && activeCapture === capture && !capture.stopping
-
-        if (!canRetry) {
-          recordCaptureRecoveryDiagnostic('capture_recovery_failed', {
-            meetingId: capture.meetingId,
-            sourceType: getSourceType(capture.sourceId),
-            segmentIndex: capture.segmentIndex,
-            reason,
-            attempt,
-            expectedAudio,
-            error: serializeErrorForDiagnostics(err)
-          })
-          console.error('Failed to recover video capture:', err)
-          await handleCaptureRecoveryTerminalFailure(capture, reason, {
-            error: err,
-            attemptCount: attempt
-          })
-          return
-        }
-
-        recordCaptureRecoveryDiagnostic('capture_recovery_attempt_failed', {
-          meetingId: capture.meetingId,
-          sourceType: getSourceType(capture.sourceId),
-          segmentIndex: capture.segmentIndex,
-          reason,
-          attempt,
-          expectedAudio,
-          error: serializeErrorForDiagnostics(err)
-        })
-        console.warn('Video capture recovery attempt failed, retrying', {
-          meetingId: capture.meetingId,
-          attempt,
-          reason,
-          error: describeError(err)
-        })
-        await delay(RECOVERY_RETRY_DELAY_MS * attempt)
-        if (activeCapture !== capture || capture.stopping || capture.finalized) {
-          return
-        }
-      }
-    }
-  })().finally(() => {
-    capture.recoveryPromise = null
-    const deferredReason = capture.deferredRecoveryReason
-    capture.deferredRecoveryReason = null
-    if (deferredReason === 'devicechange') {
-      queueCaptureRecovery(capture, 'devicechange')
-      return
-    }
-    queueMissingAudioRecovery(capture)
-  })
-
-  return capture.recoveryPromise
-}
-
 async function recoverCapture(capture: CaptureHandles, reason: string): Promise<void> {
   if (activeCapture !== capture || capture.stopping || capture.finalized) {
     return
@@ -1957,10 +1474,6 @@ async function recoverCapture(capture: CaptureHandles, reason: string): Promise<
       actualAudio: getCaptureAudioAvailability(capture)
     })
     return
-  }
-
-  if (reason.startsWith('video:')) {
-    return recoverVideoCapture(capture, reason)
   }
 
   capture.recoveryPromise = (async () => {
@@ -2001,8 +1514,6 @@ async function recoverCapture(capture: CaptureHandles, reason: string): Promise<
             expectedAudio,
             {
               sourceName: capture.sourceName,
-              consecutiveVideoRecoveries: capture.consecutiveVideoRecoveries,
-              videoDisabled: capture.videoDisabled,
               timelineOriginMs: capture.timelineOriginMs
             }
           )
@@ -2095,13 +1606,6 @@ async function recoverCapture(capture: CaptureHandles, reason: string): Promise<
             }
           }
 
-          if (reason.startsWith('video:')) {
-            replacement.consecutiveVideoRecoveries = capture.consecutiveVideoRecoveries + 1
-            scheduleVideoRecoveryStabilityReset(replacement)
-          } else {
-            replacement.consecutiveVideoRecoveries = capture.consecutiveVideoRecoveries
-          }
-
           activeCapture = replacement
           console.log(
             replacement.recoveryValidation
@@ -2192,18 +1696,11 @@ export function setUnrecoverableCaptureHandler(handler: (() => Promise<void>) | 
   unrecoverableCaptureHandler = handler
 }
 
-export function setVideoDisabledHandler(
-  handler: ((meetingId: string) => Promise<void> | void) | null
-): void {
-  videoDisabledHandler = handler
-}
-
 export async function stopCapture(): Promise<void> {
   if (!activeCapture) return
 
   const capture = activeCapture
   capture.stopping = true
-  clearVideoRecoveryStabilityTimer(capture)
   activeCapture = null
 
   await capture.recoveryPromise?.catch(() => {})

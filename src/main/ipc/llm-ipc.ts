@@ -3,6 +3,7 @@ import type { SegmentationService } from '../services/segmentation'
 import type { OllamaManager } from '../services/ollama-manager'
 import type { OllamaProvider } from '../services/llm'
 import type {
+  CodexCliStatus,
   MeetingNotesContent,
   MeetingNotesV2,
   MeetingSegments,
@@ -11,6 +12,7 @@ import type {
   SegmentationStatus,
   OllamaSetupStatus
 } from '../../shared/types'
+import { checkCodexCliStatus } from '../services/codex-cli'
 import { NotesRepository } from '../services/notes-repository'
 import { getE2EOllamaStatus, retryE2EOllamaSetup } from '../services/e2e-fixtures'
 
@@ -193,6 +195,10 @@ export function registerLlmIpc(
       }
     )
   }
+
+  ipcMain.handle('codex:check-status', async (): Promise<CodexCliStatus> => {
+    return checkCodexCliStatus()
+  })
 
   ipcMain.handle('ollama:get-setup-status', (): OllamaSetupStatus => {
     if (isE2E) {

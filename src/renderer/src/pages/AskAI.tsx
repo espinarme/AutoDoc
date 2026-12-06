@@ -17,6 +17,7 @@ import { useChatStore, type MeetingChatScope, type Message } from '../stores/cha
 import { trackEvent } from '../services/analytics'
 import { recordDiagnosticAction } from '../services/diagnostic-trail'
 import type { ChatClarificationOption, ChatSourceCard } from '../../../preload/ipc'
+import type { AiEngine } from '../../../shared/types'
 import { useI18n } from '../services/i18n'
 
 let fallbackRequestIdCounter = 0
@@ -113,6 +114,7 @@ export function AskAI(): ReactElement {
   const lastTypedAtRef = useRef(0)
   const typingTimerRef = useRef<number | null>(null)
   const [ollamaReady, setOllamaReady] = useState<boolean | null>(null)
+  const [aiEngine, setAiEngine] = useState<AiEngine>('ollama')
   const scrollRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const activeStreamCleanupRef = useRef<(() => void) | null>(null)
@@ -139,12 +141,25 @@ export function AskAI(): ReactElement {
     if (!mountedRef.current) return
     const version = ++healthCheckVersionRef.current
     let ready = false
+    let engine: AiEngine = 'ollama'
     try {
-      ready = await window.electronAPI.invoke('ollama:check-status')
+      const configuredEngine = await window.electronAPI
+        .invoke('prefs:get-ai-engine')
+        .catch(() => undefined)
+      if (configuredEngine === 'codex') {
+        engine = 'codex'
+        const status = await window.electronAPI.invoke('codex:check-status')
+        ready = Boolean(status?.installed && status?.authenticated)
+      } else {
+        ready = await window.electronAPI.invoke('ollama:check-status')
+      }
     } catch {
       // A failed health IPC check can recover on the next event or poll.
     }
-    if (mountedRef.current && version === healthCheckVersionRef.current) setOllamaReady(ready)
+    if (mountedRef.current && version === healthCheckVersionRef.current) {
+      setAiEngine(engine)
+      setOllamaReady(ready)
+    }
   }, [])
 
   useEffect(() => {
@@ -152,6 +167,9 @@ export function AskAI(): ReactElement {
     void refreshOllamaReady()
     void window.electronAPI.invoke('chat:warmup').then(refreshOllamaReady, refreshOllamaReady)
     const unsubscribe = window.electronAPI.on('ollama:setup-progress', () => {
+      void refreshOllamaReady()
+    })
+    const unsubscribeEngine = window.electronAPI.on('prefs:ai-engine-changed', () => {
       void refreshOllamaReady()
     })
     const interval = window.setInterval(() => void refreshOllamaReady(), 5000)
@@ -165,6 +183,7 @@ export function AskAI(): ReactElement {
       window.clearInterval(interval)
       window.removeEventListener('focus', onFocus)
       unsubscribe()
+      unsubscribeEngine()
     }
   }, [refreshOllamaReady])
 
@@ -568,7 +587,11 @@ export function AskAI(): ReactElement {
               {t('askAi.emptyHint')}
             </p>
             {ollamaReady === false && (
-              <p className="text-clay text-[11px] mt-1 text-pretty">{t('askAi.reconnecting')}</p>
+              <p className="text-clay text-[11px] mt-1 text-pretty">
+                {aiEngine === 'codex'
+                  ? 'Codex CLI is not ready. Run "codex login" in terminal or switch to Ollama in Settings.'
+                  : t('askAi.reconnecting')}
+              </p>
             )}
           </div>
         )}
